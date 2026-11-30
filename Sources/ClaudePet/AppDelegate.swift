@@ -27,6 +27,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var wavingUntil: Date?
     private static let waveDuration: TimeInterval = 2.5
     private var termSource: DispatchSourceSignal?
+    /// Claude Desktop's Code-tab sessions, re-read from its records every couple of seconds.
+    /// CLAUDE_PET_DESKTOP_SESSIONS points a test instance at a copy instead.
+    private let desktop = AppDelegate.devSetting("CLAUDE_PET_DESKTOP_SESSIONS")
+        .map { DesktopSessionReader(root: URL(fileURLWithPath: $0)) } ?? DesktopSessionReader()
+    /// Running sessions dismissed from the pet, with the turn edge they were dismissed at.
+    private var quietRunning: [String: Date?] = [:]
+    private let desktopRead = DesktopReadState(key: AppDelegate.devSetting("CLAUDE_PET_DESKTOP_SESSIONS") == nil
+        ? "desktopReadTurnEdges" : "desktopReadTurnEdges.test")
+    /// What the list shows, `unread` set; `desktopAll` keeps archived and older ones for the read state.
+    private var desktopSessions: [DesktopSession] = []
+    private var desktopTimer: Timer?
+    private static let desktopPollInterval: TimeInterval = 2
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // `kill`/`pkill` send SIGTERM, which skips applicationWillTerminate: route it through a normal quit
@@ -184,10 +196,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func start() {
         pet = PetController()
         pet.view.contextMenuProvider = { [unowned self] in self.buildMenu() }
-        pet.onClick = { [unowned self] in self.wakeUp() }
+        pet.onClick = { [unowned self] in
+            self.wakeUp()
+            self.openClaudeCode()
+        }
         pet.onModeChange = { [unowned self] in self.tutorial?.petModeChanged($0) }
         pet.onDemoAlertChange = { [unowned self] in self.refresh() }
+        pet.onOpenSession = { [unowned self] session in
+            guard let url = session.openURL else { return }
+            self.desktopRead.markRead(session)
+            self.readDesktopSessions()
+            NSWorkspace.shared.open(url)
+            // Desktop switches to the session but stays behind the app in front: bring it forward.
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop")
+                .first?.activate(options: [.activateAllWindows])
+        }
+        pet.onDismissSession = { [unowned self] session in
+            self.desktopRead.markRead(session)
+            if session.status == .running { self.quietRunning[session.id] = session.turnEdge }
+            self.readDesktopSessions(force: true)
+        }
+        pet.onFollowUp = { [unowned self] session, text, back in self.sendFollowUp(text, to: session, returnTo: back) }
         pet.show()
+        readDesktopSessions()
+        let poll = Timer(timeInterval: Self.desktopPollInterval, repeats: true) { [unowned self] _ in
+            self.readDesktopSessions()
+        }
+        poll.tolerance = 0.5
+        RunLoop.main.add(poll, forMode: .common)
+        desktopTimer = poll
         requests.onChange = { [unowned self] in
             self.pet.showRequest(self.requests.current, waiting: max(0, self.requests.queue.count - 1))
         }
@@ -302,6 +339,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if control["install_update"] as? Bool == true { self.updates.install() }
             // Tests: open or close the request panel as a hover would.
             if let reveal = control["reveal"] as? Bool { self.pet.revealRequest(reveal) }
+            // Tests: open the Desktop sessions card, or click one of its rows.
+            if let reveal = control["sessions"] as? Bool { self.pet.revealSessions(reveal) }
+            if let name = control["sessions_tool"] as? String { self.pet.pressSessionsTool(name) }
+            if let value = control["sessions_progress"] as? Double { self.pet.sessionsProgress(value) }
+            if let row = control["sessions_open"] as? Int { self.pet.openSessionCard(row) }
+            if let follow = control["sessions_follow"] as? [String: Any], let row = follow["row"] as? Int,
+               let text = follow["text"] as? String { self.pet.followUpSessionCard(row, text: text) }
             // Tests: renders the pet's windows to PNG, even with the display asleep.
             if let path = control["snapshot"] as? String { self.pet.snapshot(to: path) }
             // Tests: presses a request button by its title, as a click would.
@@ -381,6 +425,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             snapshot["login_item"] = LoginItem.state.rawValue
             snapshot["click_through"] = self.pet.panel.ignoresMouseEvents
             snapshot["requests"] = self.requests.queue.map { ["id": $0.id, "session": $0.session, "tool": $0.tool] }
+            snapshot["ax_trusted"] = AXIsProcessTrusted()
+            snapshot["sessions_editing"] = self.pet.sessionsEditingID ?? NSNull()
+            snapshot["sessions_keyboard"] = self.pet.sessionsKeyboard
+            snapshot["sessions_expanded"] = self.pet.sessionsExpanded
+            snapshot["sessions_centering"] = self.pet.sessionsCentering
+            snapshot["desktop_sessions"] = self.desktopSessions.map { s -> [String: Any] in
+                ["id": s.id, "title": s.title, "status": s.status.label, "detail": s.detail ?? NSNull(),
+                 "unread": s.unread, "pinned": s.pinned, "alerts": s.alerts]
+            }
             snapshot["notch_radius"] = Double(NotchGeometry.bottomRadius)
             snapshot["notch_ear"] = Double(NotchGeometry.earRadius)
             snapshot["tutorial"] = self.tutorial?.stateName ?? NSNull()
@@ -466,16 +519,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// What the pet shows: the tracker's state, unless a click made it wave, which wins for a moment
-    /// whatever Claude is doing.
+    /// whatever Claude is doing. A Desktop session that ended its turn waiting on the user raises the
+    /// pet's hand too: no hook says so, only Desktop's own record of the session.
     private func shownDisplay() -> (state: PetState, tool: ToolKind?) {
         if let until = wavingUntil, Date() < until { return (.waving, nil) }
         // The tutorial's explanation is a request too: the pet raises its hand for it.
         if pet.demoAlert { return (.waiting, nil) }
-        return tracker.display()
+        let display = tracker.display()
+        if display.state.priority < PetState.waiting.priority, desktopSessions.contains(where: \.alerts) {
+            return (.waiting, nil)
+        }
+        return display
+    }
+
+    private func readDesktopSessions(force: Bool = false) {
+        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == DesktopReadState.desktopBundleID
+        let all = desktopRead.apply(to: desktop.readAll(), desktopFrontmost: frontmost)
+        let sessions = DesktopSessionList.visible(all).map { s -> DesktopSession in
+            var s = s
+            if let edge = quietRunning[s.id] {
+                if s.status == .running && edge == s.turnEdge { s.quiet = true } else { quietRunning[s.id] = nil }
+            }
+            return s
+        }
+        guard force || sessions != desktopSessions else { return }
+        desktopSessions = sessions
+        pet.showSessions(sessions, force: force)
+        refresh()
     }
 
     /// A click on the pet (or its picture in the panel) makes it say hello, then it goes back to its
     /// state. Asleep, it wakes up and falls asleep again 10 s later if nothing happens.
+    /// A click on the pet takes the user to Claude Code: to the session waiting on them if there is one
+    /// (unread, most pressing first), else to the session Desktop last showed, on its Code tab.
+    private func openClaudeCode() {
+        let waiting = desktopSessions.filter { $0.unread && !$0.quiet }.sorted { a, b in
+            if a.status != b.status { return a.status > b.status }
+            return (a.activity ?? .distantPast) > (b.activity ?? .distantPast)
+        }.first
+        let shown = desktop.readAll().filter { !$0.archived }
+            .max { ($0.focusedAt ?? .distantPast) < ($1.focusedAt ?? .distantPast) }
+        let target = waiting ?? shown
+        if let target { desktopRead.markRead(target) }
+        let url = target?.openURL ?? URL(string: "claude://code/continue?session=last")!
+        NSWorkspace.shared.open(url)
+        NSRunningApplication.runningApplications(withBundleIdentifier: DesktopReadState.desktopBundleID)
+            .first?.activate(options: [.activateAllWindows])
+        readDesktopSessions(force: true)
+    }
+
     private func wakeUp() {
         if tracker.display().state == .sleeping { tracker.poke() }
         wavingUntil = Date().addingTimeInterval(Self.waveDuration)
@@ -721,6 +813,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: Follow-up
+
+    /// Sends a follow-up into a Desktop session. Desktop has no way to take a message from another app,
+    /// so this does what the user would: opens the session, pastes the text in its prompt and presses
+    /// Return. That needs Accessibility (to send the keystrokes). Right after, everything goes back as it
+    /// was: Desktop to the session it showed, and the keyboard to the app the user was in, so the session
+    /// works on in the background. Desktop's record then says whether a turn started; if none did, the
+    /// text stays on the clipboard to paste by hand.
+    private func sendFollowUp(_ text: String, to session: DesktopSession, returnTo previousApp: NSRunningApplication?) {
+        let pasteboard = NSPasteboard.general
+        guard let url = session.openURL else { return }
+        let trusted = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        guard trusted else {
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            NSWorkspace.shared.open(url)
+            pet.flashSessions(tr("Autorise l'accessibilité ; texte copié", "Allow Accessibility; text copied"))
+            return
+        }
+        let saved = pasteboard.string(forType: .string)
+        let sentAt = Date()
+        // What to put back afterwards: the session Desktop shows now, and whether the user was in Desktop.
+        let shownBefore = desktop.readAll().filter { !$0.archived }
+            .max { ($0.focusedAt ?? .distantPast) < ($1.focusedAt ?? .distantPast) }
+        let userWasInDesktop = previousApp?.bundleIdentifier == DesktopReadState.desktopBundleID
+        desktopRead.markRead(session)
+        NSWorkspace.shared.open(url)
+        NSRunningApplication.runningApplications(withBundleIdentifier: DesktopReadState.desktopBundleID)
+            .first?.activate(options: [.activateAllWindows])
+        // Desktop switches sessions and focuses its prompt; give it a moment before typing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == DesktopReadState.desktopBundleID else {
+                pasteboard.clearContents()
+                pasteboard.setString(text, forType: .string)
+                self.pet.flashSessions(tr("Claude n'est pas devant ; texte copié", "Claude didn't come forward; text copied"))
+                return
+            }
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            Self.postKey(9, flags: .maskCommand)   // ⌘V
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                Self.postKey(36)                      // Return
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    Self.restore(shownBefore: shownBefore, sent: session, userWasInDesktop: userWasInDesktop, app: previousApp)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                    let started = self.desktop.readAll().first { $0.id == session.id }
+                        .map { ($0.userFrame ?? .distantPast) >= sentAt } ?? false
+                    if started {
+                        if let saved {
+                            pasteboard.clearContents()
+                            pasteboard.setString(saved, forType: .string)
+                        }
+                        self.pet.flashSessions(tr("Envoyé", "Sent") + " · " + session.title)
+                    } else {
+                        pasteboard.clearContents()
+                        pasteboard.setString(text, forType: .string)
+                        self.pet.flashSessions(tr("Pas parti ; texte copié", "Didn't go through; text copied"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Puts Desktop back on the session it showed (without bringing it forward) and the keyboard back
+    /// in the user's app. The app is reopened through Launch Services: the pet is in the background by
+    /// now, and macOS lets a background app hand the focus on that way, not through `activate`.
+    private static func restore(shownBefore: DesktopSession?, sent: DesktopSession, userWasInDesktop: Bool, app: NSRunningApplication?) {
+        if let before = shownBefore, before.id != sent.id, let url = before.openURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = false
+            NSWorkspace.shared.open(url, configuration: config)
+        }
+        guard !userWasInDesktop, let app, !app.isTerminated else { return }
+        if let bundle = app.bundleURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: bundle, configuration: config) { _, error in
+                if error != nil { DispatchQueue.main.async { app.activate(options: []) } }
+            }
+        } else {
+            app.activate(options: [])
+        }
+    }
+
+    private static func postKey(_ code: CGKeyCode, flags: CGEventFlags = []) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
+            event?.flags = flags
+            event?.post(tap: .cghidEventTap)
+        }
+    }
+
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -772,6 +958,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.state = scale == pet.scale ? .on : .off
         }
         menu.addItem(submenu: size, title: tr("Taille", "Size"))
+
+        let window = NSMenu()
+        for hours in DesktopSessionList.windowChoices {
+            let title = hours % 24 == 0 ? tr("\(hours / 24) j", "\(hours / 24) day\(hours == 24 ? "" : "s")") : "\(hours) h"
+            let item = window.addItem(action: title) { [unowned self] in
+                DesktopSessionList.windowHours = hours
+                self.readDesktopSessions(force: true)
+            }
+            item.state = hours == DesktopSessionList.windowHours ? .on : .off
+        }
+        menu.addItem(submenu: window, title: tr("Sessions récentes", "Recent sessions"))
+
+        let rows = NSMenu()
+        for count in DesktopSessionList.maxRowsChoices {
+            let item = rows.addItem(action: "\(count)") { [unowned self] in
+                DesktopSessionList.maxRows = count
+                self.readDesktopSessions(force: true)
+            }
+            item.state = count == DesktopSessionList.maxRows ? .on : .off
+        }
+        menu.addItem(submenu: rows, title: tr("Sessions affichées", "Sessions shown"))
 
         menu.addItem(.separator())
         if let line = updateLine {

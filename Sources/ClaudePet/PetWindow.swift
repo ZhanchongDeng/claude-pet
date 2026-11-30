@@ -277,6 +277,18 @@ final class PetController: NSObject {
     private var typing = false
     /// Width then height, eased by `requestLayout`.
     private var reveal = Tween(duration: 0.5)
+    /// Claude Desktop's sessions, as Codex-style cards under the floating pet while no request is out.
+    private lazy var sessionsCard = SessionsCard()
+    private var overSessions = false
+    private var sessionsEditing = false
+    private var sessionsCollapse: DispatchWorkItem?
+    /// Hovering grows the toolbar after a short pause, so the mouse passing over the pet does not.
+    private var sessionsHover: DispatchWorkItem?
+    private static let hoverDelay: TimeInterval = 0.2
+    /// A card was clicked, dismissed, or got a follow-up.
+    var onOpenSession: ((DesktopSession) -> Void)?
+    var onDismissSession: ((DesktopSession) -> Void)?
+    var onFollowUp: ((DesktopSession, String, NSRunningApplication?) -> Void)?
 
     override init() {
         let saved = UserDefaults.standard.integer(forKey: Self.scaleKey)
@@ -306,6 +318,19 @@ final class PetController: NSObject {
             self.overCard = true
             self.updateFloatingCard()
         }
+        sessionsCard.onHover = { [unowned self] inside in
+            self.overSessions = inside
+            self.updateSessionsCard()
+        }
+        sessionsCard.onOpen = { [unowned self] session in self.onOpenSession?(session) }
+        sessionsCard.onDismiss = { [unowned self] session in self.onDismissSession?(session) }
+        sessionsCard.onFollowUp = { [unowned self] session, text, back in self.onFollowUp?(session, text, back) }
+        sessionsCard.onEditing = { [unowned self] editing in
+            self.sessionsEditing = editing
+            if !editing { self.trackMouse() }
+            self.updateSessionsCard()
+        }
+        sessionsCard.onLayoutChange = { [unowned self] in self.updateSessionsCard() }
         restorePosition()
         layoutFloating()
         render()
@@ -334,7 +359,87 @@ final class PetController: NSObject {
     func hide() {
         panel.orderOut(nil)
         card.hide()
+        sessionsCard.hide()
     }
+
+    // MARK: Desktop sessions
+
+    func showSessions(_ sessions: [DesktopSession], force: Bool = false) {
+        guard force || sessions != sessionsCard.sessions else { return }
+        sessionsCard.setSessions(sessions)
+        updateSessionsCard()
+    }
+
+    /// Tests: hovering the cards, a toolbar button, a card, typing a follow-up.
+    func revealSessions(_ on: Bool) {
+        overSessions = on
+        updateSessionsCard()
+    }
+    func pressSessionsTool(_ name: String) { sessionsCard.press(name) }
+    func openSessionCard(_ index: Int) {
+        let cards = sessionsCard.shownCards
+        guard index < cards.count else { return }
+        sessionsCard.onOpen?(cards[index])
+    }
+    func followUpSessionCard(_ index: Int, text: String) {
+        let cards = sessionsCard.shownCards
+        guard index < cards.count else { return }
+        sessionsCard.beginFollowUp(cards[index].id)
+        sessionsCard.typeAndSend(text)
+    }
+    func sessionsProgress(_ value: Double) { sessionsCard.snapshotProgress(CGFloat(value)) }
+    var sessionsEditingID: String? { sessionsCard.editingID }
+    var sessionsKeyboard: [String: Any] { sessionsCard.keyboardState }
+    var sessionsExpanded: Bool { sessionsCard.expanded }
+    var sessionsCentering: [String: Double] { ["pet_mid_x": Double(panel.frame.midX), "toolbar_mid_x": Double(sessionsCard.toolbarMidX ?? -1)] }
+    func flashSessions(_ text: String) {
+        sessionsCard.flash(text)
+        updateSessionsCard()
+    }
+
+    /// Floating, with no request out, the bar under the pet is always there: at rest a little colored
+    /// bar, the toolbar while the pet or the cards are hovered. The tray (stack or list) stays open
+    /// until the user folds it.
+    private func updateSessionsCard() {
+        guard mode == .floating, request == nil, panel.isVisible else {
+            sessionsCollapse?.cancel()
+            sessionsCollapse = nil
+            sessionsCard.hide()
+            return
+        }
+        if overSessions || petHovered || sessionsEditing {
+            sessionsCollapse?.cancel()
+            sessionsCollapse = nil
+            if sessionsEditing {
+                sessionsCard.showsToolbar = true
+            } else if !sessionsCard.showsToolbar, sessionsHover == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.sessionsHover = nil
+                    guard self.overSessions || self.petHovered || self.sessionsEditing else { return }
+                    self.sessionsCard.showsToolbar = true
+                    self.sessionsCard.show(near: self.panel.frame)
+                }
+                sessionsHover = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverDelay, execute: work)
+            }
+        } else if sessionsCard.showsToolbar || sessionsHover != nil, sessionsCollapse == nil {
+            sessionsHover?.cancel()
+            sessionsHover = nil
+            // A grace period, so crossing from the pet to the toolbar keeps it.
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.sessionsCollapse = nil
+                guard !self.overSessions, !self.petHovered, !self.sessionsEditing else { return }
+                self.sessionsCard.showsToolbar = false
+                self.sessionsCard.show(near: self.panel.frame)
+            }
+            sessionsCollapse = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        }
+        sessionsCard.show(near: panel.frame)
+    }
+
     var isVisible: Bool { panel.isVisible }
 
     func update(state: PetState, tool: ToolKind?) {
@@ -409,6 +514,7 @@ final class PetController: NSObject {
         }
         attention.target = attentionTarget
         syncRequestUI()
+        updateSessionsCard()
         startMotion()
     }
 
@@ -439,6 +545,7 @@ final class PetController: NSObject {
         }
         write(view, path)
         if let content = card.contentView { write(content, path + "-card.png") }
+        if let content = sessionsCard.contentView { write(content, path + "-sessions.png") }
     }
 
     /// Puts the request where the current mode shows it.
@@ -446,6 +553,7 @@ final class PetController: NSObject {
         switch mode {
         case .notch:
             card.hide()
+            sessionsCard.hide()
             guard let geometry = notch else { return }
             if request != nil {
                 if requestView.superview !== requestClip { requestClip.addSubview(requestView) }
@@ -459,6 +567,7 @@ final class PetController: NSObject {
         case .floating:
             bannerLabel.alphaValue = 0
             updateFloatingCard()
+            updateSessionsCard()
         case .flying, .dragging, .dropping:
             hideRequestUI()
         }
@@ -517,6 +626,7 @@ final class PetController: NSObject {
 
     private func hideRequestUI() {
         hideCard()
+        sessionsCard.hide()
         bannerLabel.alphaValue = 0
         if requestView.superview === requestClip { requestView.isHidden = true }
     }
@@ -541,6 +651,7 @@ final class PetController: NSObject {
         let y = (corner == .bottomLeft || corner == .bottomRight) ? screen.minY + margin : screen.maxY - size.height - margin
         panel.setFrameOrigin(NSPoint(x: x, y: y))
         card.follow(panel.frame)
+        sessionsCard.follow(panel.frame)
         trackMouse()
     }
 
@@ -1031,7 +1142,7 @@ final class PetController: NSObject {
             if panel.ignoresMouseEvents == hit { panel.ignoresMouseEvents = !hit }
             if hit != petHovered {
                 petHovered = hit
-                if request != nil { updateFloatingCard() }
+                if request != nil { updateFloatingCard() } else { updateSessionsCard() }
             }
         case .notch:
             let inBox = view.hitsBox(at: local)
@@ -1148,6 +1259,7 @@ final class PetController: NSObject {
     @objc private func windowDidMove(_ note: Notification) {
         guard mode == .floating else { return }
         card.follow(panel.frame)
+        sessionsCard.follow(panel.frame)
         UserDefaults.standard.set(NSStringFromPoint(panel.frame.origin), forKey: Self.originKey)
     }
 
