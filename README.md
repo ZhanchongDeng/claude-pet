@@ -1,5 +1,12 @@
 # Claude Pet
 
+> **This is a fork** of [thomaslorenzini/claude-pet](https://github.com/thomaslorenzini/claude-pet) that also follows
+> the sessions in Claude Desktop's Code tab: it reads which ones wait on you, are ready for review or still running,
+> keeps track of what you have read, and shows them as Codex-style cards under the floating pet (a bell, a stack, a
+> list), where you can open a session or send it a follow-up. Clicking the pet opens Claude Code. Build it with
+> `DIRECT=1 sh scripts/bundle.sh`; the website and downloads below are the original project's, which this fork does
+> not update from.
+
 A pixel-art pet for macOS that lives in your MacBook's notch and reacts to what Claude Code is doing. It thinks while
 Claude thinks, types on a tiny laptop while Claude runs commands, waves at you when Claude needs an answer, and naps
 when nothing happens. When Claude asks for a permission or a question, you can answer right from the notch.
