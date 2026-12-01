@@ -53,8 +53,6 @@ struct DesktopSession: Equatable {
     let userFrame: Date?
     /// Set by `DesktopReadState`: the last turn ended after the user last looked at it.
     var unread = false
-    /// Dismissed from the pet while running: no card for it until its turn ends.
-    var quiet = false
 
     /// The pet raises its hand: a session waits on the user and they have not looked since.
     var alerts: Bool { unread && status >= .blocked }
@@ -200,11 +198,16 @@ final class DesktopReadState {
     /// opens it from the pet, or a newer turn ends (which is news of its own).
     private var forced: [String: Double]
     private var forcedKey: String { key + ".markedUnread" }
+    /// Dismissed from the pet, with when: gone from the pet until a turn ends after that, like a
+    /// notification that comes back with the next news.
+    private var dismissed: [String: Double]
+    private var dismissedKey: String { key + ".dismissed" }
 
     /// `key`: a test instance reading other records keeps its marks apart from the real ones.
     init(key: String = "desktopReadTurnEdges") {
         self.key = key
         forced = UserDefaults.standard.dictionary(forKey: key + ".markedUnread") as? [String: Double] ?? [:]
+        dismissed = UserDefaults.standard.dictionary(forKey: key + ".dismissed") as? [String: Double] ?? [:]
         if let saved = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] {
             edges = saved
         } else {
@@ -215,7 +218,8 @@ final class DesktopReadState {
     }
     private var firstRun = false
 
-    /// Updates what was read from the sessions as they are now; returns them with `unread` set.
+    /// Updates what was read from the sessions as they are now; returns them with `unread` set, leaving
+    /// out the ones dismissed since their last turn ended.
     func apply(to sessions: [DesktopSession], desktopFrontmost: Bool) -> [DesktopSession] {
         var changed = false
         func markRead(_ s: DesktopSession) {
@@ -253,7 +257,17 @@ final class DesktopReadState {
             UserDefaults.standard.set(forced, forKey: forcedKey)
         }
 
-        return sessions.map { s in
+        // A running session's edge is when its turn started: it stays dismissed until that turn ends.
+        let stillDismissed = dismissed.filter { id, at in
+            guard let s = byID[id] else { return false }
+            return s.status == .running || (s.turnEdge?.timeIntervalSince1970 ?? 0) <= at
+        }
+        if stillDismissed.count != dismissed.count {
+            dismissed = stillDismissed
+            UserDefaults.standard.set(dismissed, forKey: dismissedKey)
+        }
+
+        return sessions.filter { dismissed[$0.id] == nil }.map { s in
             var s = s
             let edge = s.turnEdge?.timeIntervalSince1970 ?? 0
             s.unread = s.status != .running && (edge > (edges[s.id] ?? 0) || forced[s.id] != nil)
@@ -266,6 +280,13 @@ final class DesktopReadState {
         guard let edge = session.turnEdge?.timeIntervalSince1970 else { return }
         edges[session.id] = max(edges[session.id] ?? 0, edge)
         UserDefaults.standard.set(edges, forKey: key)
+    }
+
+    /// Read, and off the pet until its next turn ends.
+    func dismiss(_ session: DesktopSession, at now: Date = Date()) {
+        markRead(session)
+        dismissed[session.id] = now.timeIntervalSince1970
+        UserDefaults.standard.set(dismissed, forKey: dismissedKey)
     }
 
     /// Back to unread, like Desktop's "Mark as unread". A running session has nothing to read yet.

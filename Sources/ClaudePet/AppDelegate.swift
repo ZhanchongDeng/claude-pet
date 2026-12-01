@@ -31,8 +31,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// CLAUDE_PET_DESKTOP_SESSIONS points a test instance at a copy instead.
     private let desktop = AppDelegate.devSetting("CLAUDE_PET_DESKTOP_SESSIONS")
         .map { DesktopSessionReader(root: URL(fileURLWithPath: $0)) } ?? DesktopSessionReader()
-    /// Running sessions dismissed from the pet, with the turn edge they were dismissed at.
-    private var quietRunning: [String: Date?] = [:]
     private let desktopRead = DesktopReadState(key: AppDelegate.devSetting("CLAUDE_PET_DESKTOP_SESSIONS") == nil
         ? "desktopReadTurnEdges" : "desktopReadTurnEdges.test")
     /// What the list shows, `unread` set; `desktopAll` keeps archived and older ones for the read state.
@@ -239,8 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 .first?.activate(options: [.activateAllWindows])
         }
         pet.onDismissSession = { [unowned self] session in
-            self.desktopRead.markRead(session)
-            if session.status == .running { self.quietRunning[session.id] = session.turnEdge }
+            self.desktopRead.dismiss(session)
             self.readDesktopSessions(force: true)
         }
         pet.onToggleRead = { [unowned self] card in
@@ -381,6 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Tests: wear a Codex pet by id ("" for the pixel pet).
             if let id = control["skin"] as? String { self.chooseSkin(id.isEmpty ? nil : id) }
             if let id = control["sessions_toggle_read"] as? String { self.pet.toggleReadSessionCard(id) }
+            if let id = control["sessions_dismiss"] as? String { self.pet.dismissSessionCard(id) }
             if let follow = control["sessions_follow"] as? [String: Any], let row = follow["row"] as? Int,
                let text = follow["text"] as? String { self.pet.followUpSessionCard(row, text: text) }
             // Tests: renders the pet's windows to PNG, even with the display asleep.
@@ -575,9 +573,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let all = desktopRead.apply(to: desktop.readAll(), desktopFrontmost: frontmost)
         let sessions = DesktopSessionList.visible(all).map { s -> DesktopSession in
             var s = s
-            if let edge = quietRunning[s.id] {
-                if s.status == .running && edge == s.turnEdge { s.quiet = true } else { quietRunning[s.id] = nil }
-            }
             if let words = digest.detail(for: s) { s.detail = words }
             return s
         }
@@ -592,7 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A click on the pet takes the user to Claude Code: to the session waiting on them if there is one
     /// (unread, most pressing first), else to the session Desktop last showed, on its Code tab.
     private func openClaudeCode() {
-        let waiting = desktopSessions.filter { $0.unread && !$0.quiet }.sorted { a, b in
+        let waiting = desktopSessions.filter(\.unread).sorted { a, b in
             if a.status != b.status { return a.status > b.status }
             return (a.activity ?? .distantPast) > (b.activity ?? .distantPast)
         }.first

@@ -421,6 +421,10 @@ final class PetController: NSObject {
         guard let session = sessionsCard.sessions.first(where: { $0.id == id }) else { return }
         sessionsCard.onToggleRead?(session)
     }
+    func dismissSessionCard(_ id: String) {
+        guard let session = sessionsCard.sessions.first(where: { $0.id == id }) else { return }
+        sessionsCard.onDismiss?(session)
+    }
     func followUpSessionCard(_ index: Int, text: String) {
         let cards = sessionsCard.shownCards
         guard index < cards.count else { return }

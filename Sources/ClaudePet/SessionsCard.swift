@@ -135,7 +135,7 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
 
     /// Unread or running: what the collapsed stack shows, most pressing first.
     var active: [DesktopSession] {
-        sessions.filter { ($0.unread || $0.status == .running) && !$0.quiet }.sorted { a, b in
+        sessions.filter { $0.unread || $0.status == .running }.sorted { a, b in
             if a.unread != b.unread { return a.unread }
             if a.status != b.status { return a.status > b.status }
             return (a.activity ?? .distantPast) > (b.activity ?? .distantPast)
