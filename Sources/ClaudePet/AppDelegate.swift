@@ -42,6 +42,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var desktopTimer: Timer?
     private static let desktopPollInterval: TimeInterval = 2
 
+    /// An accessory app shows no menu bar, but AppKit still routes key equivalents through its main
+    /// menu: without an Edit menu, ⌘A, ⌘C, ⌘V, ⌘X and ⌘Z do nothing in any of its text fields.
+    private static func editMenu() -> NSMenu {
+        let edit = NSMenu(title: "Edit")
+        let items: [(String, Selector, String, NSEvent.ModifierFlags)] = [
+            ("Undo", Selector(("undo:")), "z", .command),
+            ("Redo", Selector(("redo:")), "z", [.command, .shift]),
+            ("Cut", #selector(NSText.cut(_:)), "x", .command),
+            ("Copy", #selector(NSText.copy(_:)), "c", .command),
+            ("Paste", #selector(NSText.paste(_:)), "v", .command),
+            ("Select All", #selector(NSText.selectAll(_:)), "a", .command),
+        ]
+        for (title, action, key, flags) in items {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = flags
+            edit.addItem(item)
+        }
+        let editItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        editItem.submenu = edit
+        let main = NSMenu()
+        main.addItem(editItem)
+        return main
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // `kill`/`pkill` send SIGTERM, which skips applicationWillTerminate: route it through a normal quit
         // so the endpoint file is removed.
@@ -49,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         termSource?.setEventHandler { NSApp.terminate(nil) }
         termSource?.resume()
+        NSApp.mainMenu = Self.editMenu()
 
         // Nothing runs (no server, no pet, no icon) before the user has accepted the installation.
         if UserDefaults.standard.bool(forKey: Self.setupAcceptedKey) {
@@ -226,6 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pet.onFollowUp = { [unowned self] session, text, back in self.sendFollowUp(text, to: session, returnTo: back) }
         pet.show()
+        if let id = PetSkin.chosenID { applySkin(id) }
         readDesktopSessions()
         let poll = Timer(timeInterval: Self.desktopPollInterval, repeats: true) { [unowned self] _ in
             self.readDesktopSessions()
@@ -352,6 +378,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let name = control["sessions_tool"] as? String { self.pet.pressSessionsTool(name) }
             if let value = control["sessions_progress"] as? Double { self.pet.sessionsProgress(value) }
             if let row = control["sessions_open"] as? Int { self.pet.openSessionCard(row) }
+            // Tests: wear a Codex pet by id ("" for the pixel pet).
+            if let id = control["skin"] as? String { self.chooseSkin(id.isEmpty ? nil : id) }
             if let id = control["sessions_toggle_read"] as? String { self.pet.toggleReadSessionCard(id) }
             if let follow = control["sessions_follow"] as? [String: Any], let row = follow["row"] as? Int,
                let text = follow["text"] as? String { self.pet.followUpSessionCard(row, text: text) }
@@ -439,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             snapshot["sessions_keyboard"] = self.pet.sessionsKeyboard
             snapshot["sessions_expanded"] = self.pet.sessionsExpanded
             snapshot["sessions_centering"] = self.pet.sessionsCentering
+            snapshot["skin"] = self.pet.skin.map { ["id": $0.info.id, "version": $0.version, "looks": $0.looks.count] } ?? NSNull()
             snapshot["desktop_sessions"] = self.desktopSessions.map { s -> [String: Any] in
                 ["id": s.id, "title": s.title, "status": s.status.label, "detail": s.detail ?? NSNull(),
                  "unread": s.unread, "pinned": s.pinned, "alerts": s.alerts]
@@ -576,6 +605,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSRunningApplication.runningApplications(withBundleIdentifier: DesktopReadState.desktopBundleID)
             .first?.activate(options: [.activateAllWindows])
         readDesktopSessions(force: true)
+    }
+
+    /// Wears a Codex pet (nil: the pixel pet) and remembers the choice.
+    private func chooseSkin(_ id: String?) {
+        PetSkin.chosenID = id
+        guard let id else {
+            pet.setSkin(nil)
+            return
+        }
+        applySkin(id)
+    }
+
+    /// Cutting a spritesheet takes a moment: done off the main thread, then worn.
+    private func applySkin(_ id: String) {
+        guard let info = PetSkin.installed().first(where: { $0.id == id }) else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let skin = PetSkin(info)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, PetSkin.chosenID == id else { return }
+                self.pet.setSkin(skin)
+            }
+        }
     }
 
     private func wakeUp() {
@@ -979,6 +1030,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.state = hours == DesktopSessionList.windowHours ? .on : .off
         }
         menu.addItem(submenu: window, title: tr("Sessions récentes", "Recent sessions"))
+
+        let pets = NSMenu()
+        let pixel = pets.addItem(action: tr("Claude (pixel)", "Claude (pixel)")) { [unowned self] in self.chooseSkin(nil) }
+        pixel.state = PetSkin.chosenID == nil ? .on : .off
+        let installed = PetSkin.installed()
+        if !installed.isEmpty { pets.addItem(.separator()) }
+        for info in installed {
+            let item = pets.addItem(action: info.name) { [unowned self] in self.chooseSkin(info.id) }
+            item.toolTip = info.description
+            item.state = PetSkin.chosenID == info.id ? .on : .off
+        }
+        pets.addItem(.separator())
+        pets.addItem(action: tr("Ouvrir le dossier des pets", "Open Pets Folder")) {
+            let folder = PetSkin.folders[1]
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(folder)
+        }
+        pets.addItem(action: tr("Trouver des pets sur petdex.dev", "Find Pets on petdex.dev")) {
+            NSWorkspace.shared.open(URL(string: "https://petdex.dev")!)
+        }
+        menu.addItem(submenu: pets, title: tr("Pet", "Pet"))
 
         let rows = NSMenu()
         for count in DesktopSessionList.maxRowsChoices {

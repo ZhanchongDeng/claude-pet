@@ -36,6 +36,16 @@ final class PetView: NSView {
     }
     /// Where the sprite is drawn, in view coordinates.
     var spriteRect = CGRect.zero { didSet { needsDisplay = true } }
+    /// A Codex pet's frame, drawn in place of the pixel canvas when set, with its skin for hit tests.
+    var skinFrame: CGImage? { didSet { needsDisplay = true } }
+    weak var skin: PetSkin?
+    /// Where the skin's frame lands: as large as fits in the sprite's rect, standing on its bottom.
+    var skinRect: CGRect {
+        guard let skinFrame, skinFrame.height > 0 else { return spriteRect }
+        let aspect = CGFloat(skinFrame.width) / CGFloat(skinFrame.height)
+        let h = min(spriteRect.height, spriteRect.width / aspect), w = h * aspect
+        return CGRect(x: spriteRect.midX - w / 2, y: spriteRect.minY, width: w, height: h)
+    }
     /// Vertical squash/stretch, applied around the sprite's feet. Width compensates.
     var squash: CGFloat = 1 { didSet { needsDisplay = true } }
     var rotation: CGFloat = 0 { didSet { needsDisplay = true } }
@@ -73,15 +83,17 @@ final class PetView: NSView {
         }
         gauges.forEach { draw($0, in: ctx) }
         if let tooltip { drawTooltip(tooltip.text, anchor: tooltip.anchor) }
-        guard let image = canvas.makeImage(), spriteRect.width > 0 else { return }
+        let image = skinFrame ?? canvas.makeImage()
+        guard let image, spriteRect.width > 0 else { return }
+        let target = skinFrame == nil ? spriteRect : skinRect
         ctx.saveGState()
-        ctx.interpolationQuality = .none
+        ctx.interpolationQuality = skinFrame == nil ? .none : .high
         let p = pivot ?? CGPoint(x: spriteRect.midX, y: spriteRect.minY)
         ctx.translateBy(x: p.x, y: p.y)
         ctx.rotate(by: rotation)
         ctx.scaleBy(x: 1 + (1 - squash) * 0.6, y: squash)
         ctx.translateBy(x: -p.x, y: -p.y)
-        ctx.draw(image, in: spriteRect)
+        ctx.draw(image, in: target)
         ctx.restoreGState()
     }
 
@@ -128,6 +140,11 @@ final class PetView: NSView {
 
     /// True when `point` (view coordinates) lands on a visible pixel of the sprite.
     func hitsSprite(at point: NSPoint) -> Bool {
+        if let skinFrame, let skin {
+            let r = skinRect
+            guard r.contains(point) else { return false }
+            return skin.alpha(of: skinFrame, at: CGPoint(x: (point.x - r.minX) / r.width, y: 1 - (point.y - r.minY) / r.height)) >= 64
+        }
         guard spriteRect.contains(point) else { return false }
         let x = Int((point.x - spriteRect.minX) / spriteRect.width * CGFloat(canvas.width))
         let y = canvas.height - 1 - Int((point.y - spriteRect.minY) / spriteRect.height * CGFloat(canvas.height))
@@ -205,7 +222,12 @@ final class PetController: NSObject {
     private(set) var state: PetState = .idle
     private(set) var tool: ToolKind?
     private(set) var mode = Mode.floating {
-        didSet { if mode != oldValue { onModeChange?(mode) } }
+        didSet {
+            guard mode != oldValue else { return }
+            onModeChange?(mode)
+            // A skin plays outside the notch only: hand the animation over when crossing it.
+            if skin != nil { render(); syncAnimation() }
+        }
     }
     /// Every mode change (the first-run tutorial follows the user's drags with it).
     var onModeChange: ((Mode) -> Void)?
@@ -214,6 +236,17 @@ final class PetController: NSObject {
     private var typingStoppedAt: CFTimeInterval?
     private static let typingResumeWindow: CFTimeInterval = 4
     private var animationTimer: Timer?
+    /// A Codex pet in place of the pixel one, everywhere but in the notch.
+    private(set) var skin: PetSkin?
+    private var skinRow = PetSkin.Row.idle
+    private var skinIndex = 0
+    private var skinTimer: Timer?
+    /// Played once over the state's row (a hop when the pointer comes onto the pet), then back.
+    private var skinOneShot: PetSkin.Row?
+    /// A v2 pet idles looking toward the pointer: one of its 16 look poses, nil when the pointer is close.
+    private var lookIndex: Int?
+    private var lookReset: DispatchWorkItem?
+    private var dragFacing = PetSkin.Row.runningRight
     private var mouseMonitors: [Any] = []
     private var mousePoll: Timer?
     private var lastMousePosition = NSPoint.zero
@@ -468,6 +501,14 @@ final class PetController: NSObject {
     /// The animation (4 fps, faster while typing) runs only while awake: asleep the frame never changes,
     /// so nothing ticks.
     private func syncAnimation() {
+        if usesSkin {
+            animationTimer?.invalidate()
+            animationTimer = nil
+            scheduleSkinFrame()
+            return
+        }
+        skinTimer?.invalidate()
+        skinTimer = nil
         let interval = 1 / SpriteComposer.fps(state: state, tool: tool)
         if state == .sleeping || animationTimer?.timeInterval != interval {
             animationTimer?.invalidate()
@@ -893,6 +934,99 @@ final class PetController: NSObject {
         }
     }
 
+    // MARK: Skin
+
+    /// Shows a Codex pet in place of the pixel one (nil: back to the pixel pet).
+    func setSkin(_ skin: PetSkin?) {
+        self.skin = skin
+        view.skin = skin
+        skinOneShot = nil
+        lookIndex = nil
+        skinRow = skinRowNow()
+        skinIndex = 0
+        if skin == nil { view.skinFrame = nil }
+        render()
+        syncAnimation()
+        updateSessionsCard()
+    }
+
+    private var usesSkin: Bool { skin != nil && mode != .notch }
+
+    /// Codex's rows for the pet's states: working is its "running", a finished task its "review".
+    private func skinRowNow() -> PetSkin.Row {
+        switch mode {
+        case .dragging, .dropping, .flying: return dragFacing
+        default: break
+        }
+        if let skinOneShot { return skinOneShot }
+        switch state {
+        case .idle, .sleeping: return .idle
+        case .thinking, .working: return .running
+        case .error: return .failed
+        case .waiting: return .waiting
+        case .happy: return .review
+        case .waving: return .waving
+        }
+    }
+
+    /// Each frame holds for its own duration. Nothing ticks asleep, or while a look pose holds still.
+    private func scheduleSkinFrame() {
+        skinTimer?.invalidate()
+        skinTimer = nil
+        guard usesSkin, let skin else { return }
+        if skinOneShot == nil && skinRow == .idle && (state == .sleeping || lookIndex != nil) { return }
+        let timer = Timer(timeInterval: skin.duration(skinRow, skinIndex), repeats: false) { [weak self] _ in
+            self?.advanceSkin()
+        }
+        timer.tolerance = 0.008
+        RunLoop.main.add(timer, forMode: .common)
+        skinTimer = timer
+    }
+
+    private func advanceSkin() {
+        guard let skin else { return }
+        skinIndex += 1
+        if skinIndex >= skin.frames(skinRow).count {
+            skinIndex = 0
+            skinOneShot = nil
+        }
+        let row = skinRow
+        render()
+        if skinRow == row { scheduleSkinFrame() }
+    }
+
+    /// A v2 pet at rest turns toward a pointer that is not on it, and back to idling 2.5 s after it stops.
+    private func lookTowardPointer() {
+        guard let skin, skin.looks.count == 16, mode == .floating else { return }
+        var look: Int?
+        if state == .idle, skinOneShot == nil, !petHovered {
+            let center = CGPoint(x: panel.frame.midX, y: panel.frame.midY)
+            let mouse = NSEvent.mouseLocation
+            let dx = mouse.x - center.x, dy = mouse.y - center.y
+            if hypot(dx, dy) > max(panel.frame.width, panel.frame.height) * 0.9 {
+                // 0° is up, clockwise, in 22.5° steps.
+                var degrees = atan2(dx, dy) * 180 / .pi
+                if degrees < 0 { degrees += 360 }
+                look = Int((degrees + 11.25) / 22.5) % 16
+            }
+        }
+        lookReset?.cancel()
+        if look != nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.lookIndex != nil else { return }
+                self.lookIndex = nil
+                self.render()
+                self.scheduleSkinFrame()
+            }
+            lookReset = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        }
+        guard look != lookIndex else { return }
+        lookIndex = look
+        render()
+        scheduleSkinFrame()
+    }
+
     // MARK: Drag
 
     private func mouseDown() {
@@ -981,6 +1115,13 @@ final class PetController: NSObject {
             d.velocity = CGPoint(x: d.velocity.x * 0.75 + v.x * 0.25, y: d.velocity.y * 0.75 + v.y * 0.25)
         }
         d.lastMouse = mouse
+        if usesSkin {
+            let facing: PetSkin.Row? = d.velocity.x > 80 ? .runningRight : d.velocity.x < -80 ? .runningLeft : nil
+            if let facing, facing != dragFacing {
+                dragFacing = facing
+                render()
+            }
+        }
 
         // Proximity to the seat, measured where the held point would sit once docked. The seat is the
         // hovered one: the drop zone looks exactly like the box under the cursor at rest.
@@ -1147,7 +1288,12 @@ final class PetController: NSObject {
         case .floating:
             let hit = view.hitsSprite(at: local)
             if panel.ignoresMouseEvents == hit { panel.ignoresMouseEvents = !hit }
+            if usesSkin { lookTowardPointer() }
             if hit != petHovered {
+                if hit, usesSkin, state != .sleeping {
+                    skinOneShot = .jumping
+                    render()
+                }
                 petHovered = hit
                 if request != nil { updateFloatingCard() } else { updateSessionsCard() }
             }
@@ -1211,7 +1357,8 @@ final class PetController: NSObject {
     /// for the sleep marks.
     var sessionsAnchor: CGRect {
         let sprite = spriteFrame
-        let bodyMid = sprite.minX + sprite.width * 11 / CGFloat(PixelCanvas.standardWidth)
+        // A skin is drawn centered; the pixel pet's body sits left of the canvas middle.
+        let bodyMid = view.skinFrame != nil ? sprite.midX : sprite.minX + sprite.width * 11 / CGFloat(PixelCanvas.standardWidth)
         var r = panel.frame
         r.origin.x = bodyMid - r.width / 2
         return r
@@ -1239,6 +1386,22 @@ final class PetController: NSObject {
     }
 
     private func render() {
+        if usesSkin, let skin {
+            let row = skinRowNow()
+            if row != skinRow {
+                skinRow = row
+                skinIndex = 0
+                scheduleSkinFrame()
+            }
+            let frames = skin.frames(row)
+            if row == .idle, let look = lookIndex, skin.looks.count == 16 {
+                view.skinFrame = skin.looks[look]
+            } else if !frames.isEmpty {
+                view.skinFrame = frames[skinIndex % frames.count]
+            }
+            return
+        }
+        view.skinFrame = nil
         switch mode {
         case .floating: view.canvas = SpriteComposer.frame(state: state, tool: tool, t: t)
         case .flying, .dragging, .dropping:
