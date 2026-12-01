@@ -391,7 +391,7 @@ final class PetController: NSObject {
     var sessionsEditingID: String? { sessionsCard.editingID }
     var sessionsKeyboard: [String: Any] { sessionsCard.keyboardState }
     var sessionsExpanded: Bool { sessionsCard.expanded }
-    var sessionsCentering: [String: Double] { ["pet_mid_x": Double(panel.frame.midX), "toolbar_mid_x": Double(sessionsCard.toolbarMidX ?? -1)] }
+    var sessionsCentering: [String: Double] { ["pet_mid_x": Double(sessionsAnchor.midX), "toolbar_mid_x": Double(sessionsCard.toolbarMidX ?? -1)] }
     func flashSessions(_ text: String) {
         sessionsCard.flash(text)
         updateSessionsCard()
@@ -418,7 +418,7 @@ final class PetController: NSObject {
                     self.sessionsHover = nil
                     guard self.overSessions || self.petHovered || self.sessionsEditing else { return }
                     self.sessionsCard.showsToolbar = true
-                    self.sessionsCard.show(near: self.panel.frame)
+                    self.sessionsCard.show(near: self.sessionsAnchor)
                 }
                 sessionsHover = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + Self.hoverDelay, execute: work)
@@ -432,12 +432,12 @@ final class PetController: NSObject {
                 self.sessionsCollapse = nil
                 guard !self.overSessions, !self.petHovered, !self.sessionsEditing else { return }
                 self.sessionsCard.showsToolbar = false
-                self.sessionsCard.show(near: self.panel.frame)
+                self.sessionsCard.show(near: self.sessionsAnchor)
             }
             sessionsCollapse = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
         }
-        sessionsCard.show(near: panel.frame)
+        sessionsCard.show(near: sessionsAnchor)
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -651,7 +651,7 @@ final class PetController: NSObject {
         let y = (corner == .bottomLeft || corner == .bottomRight) ? screen.minY + margin : screen.maxY - size.height - margin
         panel.setFrameOrigin(NSPoint(x: x, y: y))
         card.follow(panel.frame)
-        sessionsCard.follow(panel.frame)
+        sessionsCard.follow(sessionsAnchor)
         trackMouse()
     }
 
@@ -1199,6 +1199,17 @@ final class PetController: NSObject {
     /// Where the sprite is drawn right now, in screen coordinates, whatever the mode.
     var spriteFrame: CGRect { view.spriteRect.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY) }
 
+    /// Where the sessions toolbar hangs from: the pet's frame, moved over so its middle is the middle of
+    /// the body (columns 4…17 of the 24-column canvas), not of the canvas, which has room on the right
+    /// for the sleep marks.
+    var sessionsAnchor: CGRect {
+        let sprite = spriteFrame
+        let bodyMid = sprite.minX + sprite.width * 11 / CGFloat(PixelCanvas.standardWidth)
+        var r = panel.frame
+        r.origin.x = bodyMid - r.width / 2
+        return r
+    }
+
     /// The sprite and, docked or near the notch, its black box: everything the pet shows on screen.
     var visibleFrame: CGRect {
         guard let box = view.boxPath?.boundingBoxOfPath, !box.isEmpty else { return spriteFrame }
@@ -1259,7 +1270,7 @@ final class PetController: NSObject {
     @objc private func windowDidMove(_ note: Notification) {
         guard mode == .floating else { return }
         card.follow(panel.frame)
-        sessionsCard.follow(panel.frame)
+        sessionsCard.follow(sessionsAnchor)
         UserDefaults.standard.set(NSStringFromPoint(panel.frame.origin), forKey: Self.originKey)
     }
 

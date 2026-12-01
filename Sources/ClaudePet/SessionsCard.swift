@@ -55,7 +55,10 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
     /// Room around the content for the drawn shadows.
     static let margin: CGFloat = 18
     static let animationDuration: CFTimeInterval = 0.38
-    static let fadeDuration: TimeInterval = 0.16
+    /// The panel fades in and out on its own frame clock (eased, with a short slide toward the pet).
+    static let fadeInDuration: CFTimeInterval = 0.32
+    static let fadeOutDuration: CFTimeInterval = 0.26
+    static let fadeSlide: CGFloat = 6
 
     private let panel: KeyablePanel
     private let content = ActivityView()
@@ -86,8 +89,14 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
     private var openProgress: CGFloat = 0
     private var openFrom: CGFloat = 0
     private var openStart: CFTimeInterval = 0
-    private var animationTimer: Timer?
-    private var fadingOut = false
+    /// Ticks with the screen's refresh (120 Hz on ProMotion) while anything moves; nil at rest.
+    private var ticker: AnyObject?
+    /// 0 out of sight, 1 shown: the panel's alpha and slide.
+    private var fade: CGFloat = 0
+    private var fadeFrom: CGFloat = 0
+    private var fadeTarget: CGFloat = 0
+    private var fadeStart: CFTimeInterval = 0
+    private var fadingOut: Bool { fadeTarget == 0 }
 
     var onHover: ((Bool) -> Void)?
     var onOpen: ((DesktopSession) -> Void)?
@@ -188,12 +197,27 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
     }
 
     private func animate() {
-        if animationTimer == nil {
-            let timer = Timer(timeInterval: 1 / 120, repeats: true) { [weak self] _ in self?.step() }
-            RunLoop.main.add(timer, forMode: .common)
-            animationTimer = timer
+        if ticker == nil {
+            let screen = NSScreen.screens.first { $0.frame.intersects(anchor) } ?? NSScreen.main
+            if #available(macOS 14.0, *), let screen {
+                let link = screen.displayLink(target: self, selector: #selector(tick))
+                link.add(to: .main, forMode: .common)
+                ticker = link
+            } else {
+                let timer = Timer(timeInterval: 1 / 120, repeats: true) { [weak self] _ in self?.step() }
+                RunLoop.main.add(timer, forMode: .common)
+                ticker = timer
+            }
         }
         step()
+    }
+
+    @objc private func tick() { step() }
+
+    private func stopTicking() {
+        if #available(macOS 14.0, *), let link = ticker as? CADisplayLink { link.invalidate() }
+        (ticker as? Timer)?.invalidate()
+        ticker = nil
     }
 
     private func step() {
@@ -206,17 +230,22 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
         openProgress = u >= 1 ? openTarget : openFrom + (openTarget - openFrom) * Self.spring(CGFloat(u))
         // Growing has the spring; shrinking eases out without one, so leaving is calm.
         let growing = toolbarTarget > toolbarFrom
-        let v = min(1, (now - toolbarStart) / (growing ? 0.34 : 0.3))
+        let v = min(1, (now - toolbarStart) / (growing ? 0.4 : 0.34))
         let eased = growing ? Self.spring(CGFloat(v)) : Self.easeInOut(CGFloat(v))
         toolbarProgress = v >= 1 ? toolbarTarget : toolbarFrom + (toolbarTarget - toolbarFrom) * eased
-        if t >= 1 && u >= 1 && v >= 1 {
-            animationTimer?.invalidate()
-            animationTimer = nil
+        let fadingIn = fadeTarget > fadeFrom
+        let w = min(1, (now - fadeStart) / (fadingIn ? Self.fadeInDuration : Self.fadeOutDuration))
+        fade = w >= 1 ? fadeTarget : fadeFrom + (fadeTarget - fadeFrom) * (fadingIn ? Self.easeOut(CGFloat(w)) : Self.easeInOut(CGFloat(w)))
+        if t >= 1 && u >= 1 && v >= 1 && w >= 1 { stopTicking() }
+        if panel.isVisible {
+            panel.alphaValue = fade
+            if fade == 0 && fadingOut { finishFadeOut() } else { relayout() }
         }
-        refresh()
     }
 
-    private static func easeInOut(_ t: CGFloat) -> CGFloat { t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2 }
+    /// Cubic, so a change starts and ends without a jolt.
+    private static func easeInOut(_ t: CGFloat) -> CGFloat { t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2 }
+    private static func easeOut(_ t: CGFloat) -> CGFloat { 1 - pow(1 - t, 3) }
 
     /// Ease-out with a small overshoot, so the cards settle like Codex's.
     private static func spring(_ t: CGFloat) -> CGFloat {
@@ -233,14 +262,21 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
             return
         }
         if !panel.isVisible || fadingOut {
-            fadingOut = false
-            if !panel.isVisible { panel.alphaValue = 0 }
-            panel.orderFrontRegardless()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = Self.fadeDuration
-                panel.animator().alphaValue = 1
+            if !panel.isVisible {
+                fade = 0
+                panel.alphaValue = 0
+                relayout()
+                panel.orderFrontRegardless()
             }
+            setFade(1)
         }
+    }
+
+    private func setFade(_ target: CGFloat) {
+        fadeFrom = fade
+        fadeTarget = target
+        fadeStart = CACurrentMediaTime()
+        animate()
     }
 
     func hide() {
@@ -250,18 +286,14 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
 
     private func fadeOut() {
         guard panel.isVisible, !fadingOut else { return }
-        fadingOut = true
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = Self.fadeDuration
-            panel.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            guard let self, self.fadingOut else { return }
-            self.fadingOut = false
-            self.panel.orderOut(nil)
-            // Collapsed again for next time, without animating out of sight.
-            if !self.expanded { self.progress = 0 }
-            if !self.trayOpen { self.openProgress = 0 }
-        })
+        setFade(0)
+    }
+
+    private func finishFadeOut() {
+        panel.orderOut(nil)
+        // Collapsed again for next time, without animating out of sight.
+        if !expanded { progress = 0 }
+        if !trayOpen { openProgress = 0 }
     }
 
     func follow(_ anchor: CGRect) {
@@ -271,7 +303,7 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
     }
 
     private func refresh() {
-        if panel.isVisible && !fadingOut { relayout() }
+        if panel.isVisible { relayout() }
     }
 
     /// A short line in place of the toolbar ("Sent", "Copied…").
@@ -456,6 +488,9 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
         let below = anchor.minY - fullHeight + m - 2 >= visible.minY
         var frame = CGRect(x: anchor.midX - size.width / 2, y: anchor.minY - size.height + m - 2, width: size.width, height: size.height)
         if !below { frame.origin.y = anchor.maxY - m + 2 }
+        // Fading in it rises toward the pet, fading out it drifts back.
+        let fadeOffset = (1 - fade) * Self.fadeSlide
+        frame.origin.y += below ? -fadeOffset : fadeOffset
         frame.origin.x = min(max(frame.minX, visible.minX - m + 8), visible.maxX - frame.width + m - 8)
 
         // Into the (flipped) view: below the pet the distance runs down from the top, above it up from the bottom.
@@ -683,7 +718,8 @@ private final class ActivityView: NSView {
         theme.cardBorder.withAlphaComponent(theme.cardBorder.alphaComponent * t).setStroke()
         pill.stroke()
         // The buttons come in over the last part of the growth, and leave first when it shrinks.
-        let iconAlpha = max(0, (t - 0.55) / 0.45)
+        let ramp = min(1, max(0, (t - 0.4) / 0.6))
+        let iconAlpha = ramp * ramp * (3 - 2 * ramp)
         guard iconAlpha > 0.01, let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.saveGState()
         ctx.setAlpha(iconAlpha)
@@ -830,8 +866,7 @@ extension SessionsCard {
 
     /// Tests: renders the cards at a given expansion, as the animation would show them.
     func snapshotProgress(_ value: CGFloat) {
-        animationTimer?.invalidate()
-        animationTimer = nil
+        stopTicking()
         progress = value
         refresh()
     }
