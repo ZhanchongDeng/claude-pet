@@ -249,7 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if session.unread { self.desktopRead.markRead(session) } else { self.desktopRead.markUnread(session) }
             self.readDesktopSessions(force: true)
         }
-        pet.onFollowUp = { [unowned self] session, text, back in self.sendFollowUp(text, to: session, returnTo: back) }
+        pet.onFollowUp = { [unowned self] session, text in self.sendFollowUp(text, to: session) }
         pet.show()
         if let id = PetSkin.chosenID { applySkin(id) }
         readDesktopSessions()
@@ -878,11 +878,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Sends a follow-up into a Desktop session. Desktop has no way to take a message from another app,
     /// so this does what the user would: opens the session, pastes the text in its prompt and presses
-    /// Return. That needs Accessibility (to send the keystrokes). Right after, everything goes back as it
-    /// was: Desktop to the session it showed, and the keyboard to the app the user was in, so the session
-    /// works on in the background. Desktop's record then says whether a turn started; if none did, the
+    /// Return. That needs Accessibility (to send the keystrokes). Desktop stays in front on that session,
+    /// where the answer will appear. Desktop's record then says whether a turn started; if none did, the
     /// text stays on the clipboard to paste by hand.
-    private func sendFollowUp(_ text: String, to session: DesktopSession, returnTo previousApp: NSRunningApplication?) {
+    private func sendFollowUp(_ text: String, to session: DesktopSession) {
         let pasteboard = NSPasteboard.general
         guard let url = session.openURL else { return }
         let trusted = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
@@ -895,10 +894,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let saved = pasteboard.string(forType: .string)
         let sentAt = Date()
-        // What to put back afterwards: the session Desktop shows now, and whether the user was in Desktop.
-        let shownBefore = desktop.readAll().filter { !$0.archived }
-            .max { ($0.focusedAt ?? .distantPast) < ($1.focusedAt ?? .distantPast) }
-        let userWasInDesktop = previousApp?.bundleIdentifier == DesktopReadState.desktopBundleID
         desktopRead.markRead(session)
         NSWorkspace.shared.open(url)
         NSRunningApplication.runningApplications(withBundleIdentifier: DesktopReadState.desktopBundleID)
@@ -916,9 +911,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Self.postKey(9, flags: .maskCommand)   // ⌘V
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 Self.postKey(36)                      // Return
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    Self.restore(shownBefore: shownBefore, sent: session, userWasInDesktop: userWasInDesktop, app: previousApp)
-                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                     let started = self.desktop.readAll().first { $0.id == session.id }
                         .map { ($0.userFrame ?? .distantPast) >= sentAt } ?? false
@@ -935,27 +927,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
-        }
-    }
-
-    /// Puts Desktop back on the session it showed (without bringing it forward) and the keyboard back
-    /// in the user's app. The app is reopened through Launch Services: the pet is in the background by
-    /// now, and macOS lets a background app hand the focus on that way, not through `activate`.
-    private static func restore(shownBefore: DesktopSession?, sent: DesktopSession, userWasInDesktop: Bool, app: NSRunningApplication?) {
-        if let before = shownBefore, before.id != sent.id, let url = before.openURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
-            NSWorkspace.shared.open(url, configuration: config)
-        }
-        guard !userWasInDesktop, let app, !app.isTerminated else { return }
-        if let bundle = app.bundleURL {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: bundle, configuration: config) { _, error in
-                if error != nil { DispatchQueue.main.async { app.activate(options: []) } }
-            }
-        } else {
-            app.activate(options: [])
         }
     }
 

@@ -104,7 +104,7 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
     var onDismiss: ((DesktopSession) -> Void)?
     var onToggleRead: ((DesktopSession) -> Void)?
     /// A follow-up to send, with the app that had the keyboard before the field took it.
-    var onFollowUp: ((DesktopSession, String, NSRunningApplication?) -> Void)?
+    var onFollowUp: ((DesktopSession, String) -> Void)?
     /// The follow-up field takes or gives back the keyboard.
     var onEditing: ((Bool) -> Void)?
     var onLayoutChange: (() -> Void)?
@@ -381,9 +381,8 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
         guard let id = editingID, let session = sessions.first(where: { $0.id == id }) else { return }
         let text = content.fieldText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        let back = previousApp
         endEditing(handBack: false)
-        onFollowUp?(session, text, back)
+        onFollowUp?(session, text)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {

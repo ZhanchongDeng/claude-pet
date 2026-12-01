@@ -323,7 +323,7 @@ final class PetController: NSObject {
     var onDismissSession: ((DesktopSession) -> Void)?
     /// The status icon was clicked: read ↔ unread.
     var onToggleRead: ((DesktopSession) -> Void)?
-    var onFollowUp: ((DesktopSession, String, NSRunningApplication?) -> Void)?
+    var onFollowUp: ((DesktopSession, String) -> Void)?
 
     override init() {
         let saved = UserDefaults.standard.integer(forKey: Self.scaleKey)
@@ -360,7 +360,7 @@ final class PetController: NSObject {
         sessionsCard.onOpen = { [unowned self] session in self.onOpenSession?(session) }
         sessionsCard.onDismiss = { [unowned self] session in self.onDismissSession?(session) }
         sessionsCard.onToggleRead = { [unowned self] session in self.onToggleRead?(session) }
-        sessionsCard.onFollowUp = { [unowned self] session, text, back in self.onFollowUp?(session, text, back) }
+        sessionsCard.onFollowUp = { [unowned self] session, text in self.onFollowUp?(session, text) }
         sessionsCard.onEditing = { [unowned self] editing in
             self.sessionsEditing = editing
             if !editing { self.trackMouse() }
