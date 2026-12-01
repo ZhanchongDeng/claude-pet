@@ -33,11 +33,14 @@ struct DesktopSession: Equatable {
     let id: String
     /// The Claude Code session id its hooks report as `session_id`.
     let cliSessionId: String?
+    /// The Claude Code transcript (`~/.claude/projects/*/<id>.jsonl`) holding the latest turn.
+    let transcriptId: String?
     let title: String
     let cwd: String?
     let status: Status
-    /// One line on what it is doing, or what it waits for.
-    let detail: String?
+    /// What it did, or what it waits for: Desktop's short summary, replaced by the transcript's own words
+    /// when they can be read (`TranscriptDigest`).
+    var detail: String?
     /// Pinned in Desktop's sidebar (`isStarred`).
     let pinned: Bool
     let archived: Bool
@@ -167,6 +170,7 @@ final class DesktopSessionReader {
         return DesktopSession(
             id: id,
             cliSessionId: d["cliSessionId"] as? String,
+            transcriptId: (d["lastAssistantCliSessionId"] as? String) ?? (d["cliSessionId"] as? String),
             title: (d["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? tr("Session sans titre", "Untitled session"),
             cwd: d["cwd"] as? String,
             status: status,
@@ -192,10 +196,15 @@ final class DesktopReadState {
     private let key: String
     static let desktopBundleID = "com.anthropic.claudefordesktop"
     private var edges: [String: Double]
+    /// Marked unread from the pet, with when: unread until the user switches to the session after that,
+    /// opens it from the pet, or a newer turn ends (which is news of its own).
+    private var forced: [String: Double]
+    private var forcedKey: String { key + ".markedUnread" }
 
     /// `key`: a test instance reading other records keeps its marks apart from the real ones.
     init(key: String = "desktopReadTurnEdges") {
         self.key = key
+        forced = UserDefaults.standard.dictionary(forKey: key + ".markedUnread") as? [String: Double] ?? [:]
         if let saved = UserDefaults.standard.dictionary(forKey: key) as? [String: Double] {
             edges = saved
         } else {
@@ -232,18 +241,38 @@ final class DesktopReadState {
         }
         if changed { UserDefaults.standard.set(edges, forKey: key) }
 
+        let byID = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let kept = forced.filter { id, marked in
+            guard let s = byID[id], s.status != .running else { return false }
+            let switched = (s.focusedAt?.timeIntervalSince1970 ?? 0) > marked
+            let newer = (s.turnEdge?.timeIntervalSince1970 ?? 0) > marked
+            return !switched && !newer
+        }
+        if kept.count != forced.count {
+            forced = kept
+            UserDefaults.standard.set(forced, forKey: forcedKey)
+        }
+
         return sessions.map { s in
             var s = s
             let edge = s.turnEdge?.timeIntervalSince1970 ?? 0
-            s.unread = s.status != .running && edge > (edges[s.id] ?? 0)
+            s.unread = s.status != .running && (edge > (edges[s.id] ?? 0) || forced[s.id] != nil)
             return s
         }
     }
 
     func markRead(_ session: DesktopSession) {
+        if forced.removeValue(forKey: session.id) != nil { UserDefaults.standard.set(forced, forKey: forcedKey) }
         guard let edge = session.turnEdge?.timeIntervalSince1970 else { return }
         edges[session.id] = max(edges[session.id] ?? 0, edge)
         UserDefaults.standard.set(edges, forKey: key)
+    }
+
+    /// Back to unread, like Desktop's "Mark as unread". A running session has nothing to read yet.
+    func markUnread(_ session: DesktopSession) {
+        guard session.status != .running else { return }
+        forced[session.id] = Date().timeIntervalSince1970
+        UserDefaults.standard.set(forced, forKey: forcedKey)
     }
 }
 

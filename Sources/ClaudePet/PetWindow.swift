@@ -288,6 +288,8 @@ final class PetController: NSObject {
     /// A card was clicked, dismissed, or got a follow-up.
     var onOpenSession: ((DesktopSession) -> Void)?
     var onDismissSession: ((DesktopSession) -> Void)?
+    /// The status icon was clicked: read ↔ unread.
+    var onToggleRead: ((DesktopSession) -> Void)?
     var onFollowUp: ((DesktopSession, String, NSRunningApplication?) -> Void)?
 
     override init() {
@@ -324,6 +326,7 @@ final class PetController: NSObject {
         }
         sessionsCard.onOpen = { [unowned self] session in self.onOpenSession?(session) }
         sessionsCard.onDismiss = { [unowned self] session in self.onDismissSession?(session) }
+        sessionsCard.onToggleRead = { [unowned self] session in self.onToggleRead?(session) }
         sessionsCard.onFollowUp = { [unowned self] session, text, back in self.onFollowUp?(session, text, back) }
         sessionsCard.onEditing = { [unowned self] editing in
             self.sessionsEditing = editing
@@ -380,6 +383,10 @@ final class PetController: NSObject {
         let cards = sessionsCard.shownCards
         guard index < cards.count else { return }
         sessionsCard.onOpen?(cards[index])
+    }
+    func toggleReadSessionCard(_ id: String) {
+        guard let session = sessionsCard.sessions.first(where: { $0.id == id }) else { return }
+        sessionsCard.onToggleRead?(session)
     }
     func followUpSessionCard(_ index: Int, text: String) {
         let cards = sessionsCard.shownCards

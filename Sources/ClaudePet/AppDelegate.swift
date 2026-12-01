@@ -37,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ? "desktopReadTurnEdges" : "desktopReadTurnEdges.test")
     /// What the list shows, `unread` set; `desktopAll` keeps archived and older ones for the read state.
     private var desktopSessions: [DesktopSession] = []
+    /// The words each card shows, from the end of the session's transcript.
+    private let digest = TranscriptDigest()
     private var desktopTimer: Timer?
     private static let desktopPollInterval: TimeInterval = 2
 
@@ -216,6 +218,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if session.status == .running { self.quietRunning[session.id] = session.turnEdge }
             self.readDesktopSessions(force: true)
         }
+        pet.onToggleRead = { [unowned self] card in
+            // The card may have been drawn before the last read: decide on the session as it is now.
+            let session = self.desktopSessions.first { $0.id == card.id } ?? card
+            if session.unread { self.desktopRead.markRead(session) } else { self.desktopRead.markUnread(session) }
+            self.readDesktopSessions(force: true)
+        }
         pet.onFollowUp = { [unowned self] session, text, back in self.sendFollowUp(text, to: session, returnTo: back) }
         pet.show()
         readDesktopSessions()
@@ -344,6 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let name = control["sessions_tool"] as? String { self.pet.pressSessionsTool(name) }
             if let value = control["sessions_progress"] as? Double { self.pet.sessionsProgress(value) }
             if let row = control["sessions_open"] as? Int { self.pet.openSessionCard(row) }
+            if let id = control["sessions_toggle_read"] as? String { self.pet.toggleReadSessionCard(id) }
             if let follow = control["sessions_follow"] as? [String: Any], let row = follow["row"] as? Int,
                let text = follow["text"] as? String { self.pet.followUpSessionCard(row, text: text) }
             // Tests: renders the pet's windows to PNG, even with the display asleep.
@@ -540,6 +549,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let edge = quietRunning[s.id] {
                 if s.status == .running && edge == s.turnEdge { s.quiet = true } else { quietRunning[s.id] = nil }
             }
+            if let words = digest.detail(for: s) { s.detail = words }
             return s
         }
         guard force || sessions != desktopSessions else { return }

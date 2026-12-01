@@ -43,7 +43,8 @@ private struct CardItem {
 /// spreads the stack out instead of swapping one view for another.
 final class SessionsCard: NSObject, NSTextFieldDelegate {
     static let cardWidth: CGFloat = 340
-    static let cardHeight: CGFloat = 62
+    /// A title and two lines of what the session came to.
+    static let cardHeight: CGFloat = 78
     static let fieldHeight: CGFloat = 46
     static let toolbarSize = CGSize(width: 172, height: 44)
     static let gap: CGFloat = 10
@@ -101,6 +102,7 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
     var onHover: ((Bool) -> Void)?
     var onOpen: ((DesktopSession) -> Void)?
     var onDismiss: ((DesktopSession) -> Void)?
+    var onToggleRead: ((DesktopSession) -> Void)?
     /// A follow-up to send, with the app that had the keyboard before the field took it.
     var onFollowUp: ((DesktopSession, String, NSRunningApplication?) -> Void)?
     /// The follow-up field takes or gives back the keyboard.
@@ -605,6 +607,8 @@ private final class ActivityView: NSView {
         }
     }
 
+    /// The status icon, which toggles read and unread.
+    private func iconRect(_ card: CGRect) -> CGRect { CGRect(x: card.minX + 10, y: card.minY + 6, width: 32, height: 32) }
     private func closeRect(_ card: CGRect) -> CGRect { CGRect(x: card.minX - 6, y: card.minY - 6, width: 22, height: 22) }
     private func replyRect(_ card: CGRect) -> CGRect {
         CGRect(x: card.maxX - 52, y: card.minY + (SessionsCard.cardHeight - 38) / 2, width: 38, height: 38)
@@ -628,7 +632,9 @@ private final class ActivityView: NSView {
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         let card = clickable.last { $0.rect.insetBy(dx: -8, dy: -8).contains(p) }?.session.id
-        let control = toolbarButtons().first { $0.rect.contains(p) }?.name
+        var control = toolbarButtons().first { $0.rect.contains(p) }?.name
+        if control == nil, let item = clickable.last(where: { $0.rect.contains(p) }), item.session.status != .running,
+           iconRect(item.rect).contains(p) { control = "icon:" + item.session.id }
         if card != hoveredCard || control != hoveredControl {
             hoveredCard = card
             hoveredControl = control
@@ -656,6 +662,7 @@ private final class ActivityView: NSView {
             let session = item.session
             if hoveredCard == session.id, closeRect(item.rect).contains(p) { owner.onDismiss?(session); return }
             if session.id != editingID, replyRect(item.rect).contains(p) { owner.beginFollowUp(session.id); return }
+            if session.status != .running, iconRect(item.rect).contains(p) { owner.onToggleRead?(session); return }
             if item.rect.contains(p) {
                 guard session.id != editingID else { return }
                 // The stack spreads into the list on a click; in the list, a click opens the session.
@@ -780,6 +787,10 @@ private final class ActivityView: NSView {
         ctx.beginTransparencyLayer(auxiliaryInfo: nil)
         path.addClip()
         let live = s.unread || s.status == .running
+        if hoveredControl == "icon:" + s.id {
+            theme.field.withAlphaComponent(0.8).setFill()
+            NSBezierPath(ovalIn: iconRect(rect).insetBy(dx: 2, dy: 2)).fill()
+        }
         drawStatusIcon(s, center: CGPoint(x: rect.minX + 26, y: rect.minY + 22), live: live)
 
         let editing = s.id == editingID
@@ -795,9 +806,18 @@ private final class ActivityView: NSView {
         }
         let folder = s.cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
         let detail = s.status == .running && s.detail == nil ? tr("En cours…", "Working…") : (s.detail ?? folder ?? "")
-        let prefix = live ? "" : "\(s.status.label) · "
-        oneLine(prefix + detail, .systemFont(ofSize: 13), theme.detail)
-            .draw(at: CGPoint(x: titleX, y: rect.minY + 33), width: rect.maxX - rightRoom - titleX)
+        // The icon says the status; the two lines say what it came to. Two parts get a line each.
+        let detailWidth = rect.maxX - rightRoom - titleX
+        let parts = detail.components(separatedBy: "\n")
+        if parts.count >= 2 {
+            oneLine(parts[0], .systemFont(ofSize: 12.5), theme.detail).draw(at: CGPoint(x: titleX, y: rect.minY + 32), width: detailWidth)
+            oneLine(parts[1], .systemFont(ofSize: 12.5, weight: live ? .medium : .regular), live ? theme.title : theme.detail)
+                .draw(at: CGPoint(x: titleX, y: rect.minY + 49), width: detailWidth)
+        } else {
+            twoLines(detail, .systemFont(ofSize: 12.5), theme.detail)
+                .draw(with: CGRect(x: titleX, y: rect.minY + 32, width: detailWidth, height: 34),
+                      options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        }
         if hovered {
             let reply = replyRect(rect)
             theme.button.setFill()
@@ -818,7 +838,8 @@ private final class ActivityView: NSView {
     private func drawStatusIcon(_ s: DesktopSession, center: CGPoint, live: Bool) {
         let r: CGFloat = 8.5
         let rect = CGRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r)
-        let color = live ? s.status.color : theme.dim
+        // Unread "done" is green, like the bar and the bell's count: grey is kept for what was read.
+        let color = live ? (s.status == .done ? DesktopSession.Status.running.color : s.status.color) : theme.dim
         if s.status == .running {
             color.withAlphaComponent(0.25).setStroke()
             let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.5, dy: 1.5))
@@ -838,6 +859,7 @@ private final class ActivityView: NSView {
         switch s.status {
         case .needsYou: glyph = "questionmark"
         case .blocked: glyph = "exclamationmark"
+        case .review: glyph = "eye.fill"
         default: glyph = "checkmark"
         }
         drawSymbol(glyph, center: center, size: 9, color: .white, weight: .heavy)
@@ -850,6 +872,15 @@ private final class ActivityView: NSView {
         let s = image.size
         image.draw(in: CGRect(x: center.x - s.width / 2, y: center.y - s.height / 2, width: s.width, height: s.height),
                    from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    /// Wraps, and ends in "…" where the space runs out.
+    private func twoLines(_ text: String, _ font: NSFont, _ color: NSColor) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byWordWrapping
+        style.lineSpacing = 1
+        return NSAttributedString(string: text.replacingOccurrences(of: "\n", with: " "),
+                                  attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
     }
 
     private func oneLine(_ text: String, _ font: NSFont, _ color: NSColor) -> NSAttributedString {
