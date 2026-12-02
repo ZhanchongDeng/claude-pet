@@ -647,6 +647,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.view.onToggleVisible = { [unowned self] in self.toggleVisible() }
         panel.view.onToggleNotch = { [unowned self] in self.toggleNotch() }
         panel.view.onStats = { [unowned self] in self.openStats() }
+        panel.view.onPickPet = { [unowned self] id in
+            self.chooseSkin(id)
+            self.panel.refresh()
+        }
+        panel.view.onLayoutChange = { [unowned self] in self.panel.refresh() }
         panel.view.onUpdate = { [unowned self] in
             self.panel.close()
             self.updates.install()
@@ -700,7 +705,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let today = StatsSummary(entries: TokenLedger.shared.entries, query: StatsQuery(period: .today))
             m.statsToday = StatsFormat.compact(Double(today.total)) + " tokens"
         }
+        m.pets = petChoices()
+        m.petID = PetSkin.chosenID
         return m
+    }
+
+    /// Each pet's first idle frame, by folder, read once in the background.
+    private var petThumbnails: [URL: CGImage] = [:]
+    private var readingThumbnails = Set<URL>()
+    private lazy var pixelThumbnail: CGImage? = SpriteComposer.frame(state: .idle, tool: nil, t: 0, bubble: false)
+        .makeImage().map(PetPicker.trimmed)
+
+    /// The pixel pet, then the installed pets; a missing thumbnail is read now and the panel redrawn.
+    private func petChoices() -> [PetPicker.Choice] {
+        let installed = PetSkin.installed()
+        let missing = installed.filter { petThumbnails[$0.folder] == nil && !readingThumbnails.contains($0.folder) }
+        if !missing.isEmpty {
+            missing.forEach { readingThumbnails.insert($0.folder) }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let read = missing.compactMap { info in PetSkin.thumbnail(info).map { (info.folder, PetPicker.trimmed($0)) } }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    for (folder, image) in read { self.petThumbnails[folder] = image }
+                    self.panel.refresh()
+                }
+            }
+        }
+        return [PetPicker.Choice(id: nil, name: "Claude", image: pixelThumbnail, pixel: true)]
+            + installed.map { PetPicker.Choice(id: $0.id, name: $0.name, image: petThumbnails[$0.folder], pixel: false) }
     }
 
     // MARK: Statistics window

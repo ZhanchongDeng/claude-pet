@@ -187,6 +187,9 @@ final class ControlPanelView: NSView {
         var update: String?
         /// Today's tokens for the statistics row, once the transcripts were read.
         var statsToday: String?
+        /// The pets to wear, the pixel pet first, and the one worn (nil: the pixel pet).
+        var pets: [PetPicker.Choice] = []
+        var petID: String?
     }
 
     static let width: CGFloat = 320
@@ -200,11 +203,17 @@ final class ControlPanelView: NSView {
     var onToggleNotch: (() -> Void)?
     var onUpdate: (() -> Void)?
     var onStats: (() -> Void)?
+    var onPickPet: ((String?) -> Void)?
+    /// The pet picker opened or closed: the window has a new height.
+    var onLayoutChange: (() -> Void)?
 
     let stage = PetStage()
     private let visibleRow = SettingRow(accessory: PanelToggle())
     private let notchRow = SettingRow(accessory: PanelToggle())
     private let statsRow = SettingRow(accessory: ChevronAccessory())
+    private let petRow = SettingRow(accessory: DisclosureAccessory())
+    let picker = PetPicker()
+    private(set) var petsOpen = false
     private let settingsButton = FooterButton(title: tr("Réglages…", "Settings…"), shortcut: "⌘,")
     private let quitButton = FooterButton(title: tr("Quitter", "Quit"), shortcut: "⌘Q")
     private let updateButton: FooterButton = {
@@ -213,16 +222,21 @@ final class ControlPanelView: NSView {
         return button
     }()
 
-    // Layout, top to bottom: stage, usage title, rings and their labels, the quick settings card, the update
-    // line (only when there is one), a hairline, the footer.
+    // Layout, top to bottom: stage, usage title, rings and their labels, the quick settings card (its last
+    // row opens the pet picker beneath it), the update line (only when there is one), a hairline, the footer.
     private static let stageRect = CGRect(x: pad, y: pad, width: width - 2 * pad, height: 112)
     private static let usageTitleY: CGFloat = stageRect.maxY + 18
     private static let ringsY: CGFloat = usageTitleY + 24
     private static let ringSize: CGFloat = 50
     private static let rowHeight: CGFloat = 48
-    private static let cardRect = CGRect(x: pad, y: ringsY + ringSize + 50, width: width - 2 * pad, height: 3 * rowHeight)
-    private static let updateY: CGFloat = cardRect.maxY + 8
-    private var separatorY: CGFloat { Self.cardRect.maxY + (model.update == nil ? 12 : 8 + 24 + 8) }
+    private static let rows = 4
+    private var pickerHeight: CGFloat { petsOpen ? picker.height(forWidth: Self.width - 2 * Self.pad) : 0 }
+    private var cardRect: CGRect {
+        CGRect(x: Self.pad, y: Self.ringsY + Self.ringSize + 50, width: Self.width - 2 * Self.pad,
+               height: CGFloat(Self.rows) * Self.rowHeight + pickerHeight)
+    }
+    private var updateY: CGFloat { cardRect.maxY + 8 }
+    private var separatorY: CGFloat { cardRect.maxY + (model.update == nil ? 12 : 8 + 24 + 8) }
     private var footerY: CGFloat { separatorY + 8 }
     var preferredHeight: CGFloat { footerY + 24 + 9 }
 
@@ -232,6 +246,8 @@ final class ControlPanelView: NSView {
         addSubview(visibleRow)
         addSubview(notchRow)
         addSubview(statsRow)
+        addSubview(petRow)
+        addSubview(picker)
         addSubview(settingsButton)
         addSubview(quitButton)
         addSubview(updateButton)
@@ -240,6 +256,8 @@ final class ControlPanelView: NSView {
         visibleRow.onClick = { [weak self] in self?.onToggleVisible?() }
         notchRow.onClick = { [weak self] in self?.onToggleNotch?() }
         statsRow.onClick = { [weak self] in self?.onStats?() }
+        petRow.onClick = { [weak self] in self?.togglePets() }
+        picker.onPick = { [weak self] id in self?.onPickPet?(id) }
         quitButton.onClick = { [weak self] in self?.onQuit?() }
         updateButton.onClick = { [weak self] in self?.onUpdate?() }
         apply()
@@ -263,6 +281,12 @@ final class ControlPanelView: NSView {
         (notchRow.accessory as! PanelToggle).isOn = model.notch
         statsRow.title = tr("Statistiques", "Statistics")
         statsRow.subtitle = model.statsToday.map { tr("Aujourd'hui : ", "Today: ") + $0 } ?? tr("Tokens, modèles et activité", "Tokens, models and activity")
+        petRow.title = tr("Pet", "Pet")
+        petRow.subtitle = model.pets.first { $0.id == model.petID }?.name ?? tr("Claude", "Claude")
+        (petRow.accessory as! DisclosureAccessory).isOpen = petsOpen
+        picker.choices = model.pets
+        picker.selectedID = model.petID
+        picker.isHidden = !petsOpen
         updateButton.isHidden = model.update == nil
         updateButton.title = model.update ?? ""
         needsLayout = true
@@ -272,9 +296,12 @@ final class ControlPanelView: NSView {
     override func layout() {
         super.layout()
         stage.frame = Self.stageRect
-        visibleRow.frame = CGRect(x: Self.cardRect.minX, y: Self.cardRect.minY, width: Self.cardRect.width, height: Self.rowHeight)
+        let card = cardRect
+        visibleRow.frame = CGRect(x: card.minX, y: card.minY, width: card.width, height: Self.rowHeight)
         notchRow.frame = visibleRow.frame.offsetBy(dx: 0, dy: Self.rowHeight)
         statsRow.frame = notchRow.frame.offsetBy(dx: 0, dy: Self.rowHeight)
+        petRow.frame = statsRow.frame.offsetBy(dx: 0, dy: Self.rowHeight)
+        picker.frame = CGRect(x: card.minX, y: petRow.frame.maxY - 6, width: card.width, height: pickerHeight)
         // The footer buttons hang off the right edge, their hover plate aligned with the cards' edge.
         let quit = quitButton.fittingSize, settings = settingsButton.fittingSize
         quitButton.frame = CGRect(x: bounds.width - Self.pad - quit.width + 6, y: footerY, width: quit.width, height: quit.height)
@@ -282,7 +309,7 @@ final class ControlPanelView: NSView {
                                       width: settings.width, height: settings.height)
         // Its dot and text line up with the server's in the footer.
         let update = updateButton.fittingSize
-        updateButton.frame = CGRect(x: Self.pad - 7, y: Self.updateY, width: min(update.width, bounds.width - 2 * Self.pad + 7),
+        updateButton.frame = CGRect(x: Self.pad - 7, y: updateY, width: min(update.width, bounds.width - 2 * Self.pad + 7),
                                     height: update.height)
         removeAllToolTips()
         addToolTip(CGRect(x: 0, y: footerY, width: settingsButton.frame.minX, height: 24), owner: self, userData: nil)
@@ -316,12 +343,13 @@ final class ControlPanelView: NSView {
         }
 
         // Quick settings card, hairlines between its rows.
+        let card = cardRect
         theme.card.setFill()
-        NSBezierPath(roundedRect: Self.cardRect, xRadius: 11, yRadius: 11).fill()
+        NSBezierPath(roundedRect: card, xRadius: 11, yRadius: 11).fill()
         theme.stroke.setFill()
-        for row in 1...2 {
-            CGRect(x: Self.cardRect.minX + 12, y: Self.cardRect.minY + CGFloat(row) * Self.rowHeight - 0.5,
-                   width: Self.cardRect.width - 24, height: 1).fill()
+        for row in 1..<Self.rows {
+            CGRect(x: card.minX + 12, y: card.minY + CGFloat(row) * Self.rowHeight - 0.5,
+                   width: card.width - 24, height: 1).fill()
         }
 
         // Hairline over the footer, full width like a menu's separator.
@@ -380,6 +408,12 @@ final class ControlPanelView: NSView {
         number.draw(at: CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
     }
 
+    private func togglePets() {
+        petsOpen.toggle()
+        apply()
+        onLayoutChange?()
+    }
+
     /// Tests: the footer buttons and the stage, by name.
     func press(_ name: String) {
         switch name {
@@ -389,6 +423,7 @@ final class ControlPanelView: NSView {
         case "visible": onToggleVisible?()
         case "notch": onToggleNotch?()
         case "stats": onStats?()
+        case "pets": togglePets()
         case "update": if model.update != nil { onUpdate?() }
         default: break
         }

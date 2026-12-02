@@ -74,17 +74,28 @@ final class PetSkin {
                     description: json["description"] as? String, folder: folder)
     }
 
-    /// Loads the spritesheet and cuts it into frames; nil when it is missing or not Codex-shaped.
-    init?(_ info: Info) {
-        guard let json = Self.readJSON(info.folder) else { return nil }
+    /// The spritesheet, with its row count and cell size; nil when it is missing or not Codex-shaped.
+    private static func sheet(_ info: Info) -> (image: CGImage, rows: Int, cellW: Int, cellH: Int)? {
+        guard let json = readJSON(info.folder) else { return nil }
         let sheetURL = info.folder.appendingPathComponent((json["spritesheetPath"] as? String) ?? "spritesheet.webp")
         guard let source = CGImageSourceCreateWithURL(sheetURL as CFURL, nil),
               let sheet = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
         // Some sheets are exported at another size: measure cells from the sheet, not from the spec.
         let rows = (json["spriteVersionNumber"] as? Int ?? 1) >= 2 ? 11 : 9
-        let cellW = sheet.width / Self.columns
-        let cellH = sheet.height / rows
+        let cellW = sheet.width / columns, cellH = sheet.height / rows
         guard cellW > 0, cellH > 0 else { return nil }
+        return (sheet, rows, cellW, cellH)
+    }
+
+    /// The first idle frame alone, for a picker: reads the sheet without cutting the rest.
+    static func thumbnail(_ info: Info) -> CGImage? {
+        guard let s = sheet(info) else { return nil }
+        return s.image.cropping(to: CGRect(x: 0, y: 0, width: s.cellW, height: s.cellH))
+    }
+
+    /// Loads the spritesheet and cuts it into frames; nil when it is missing or not Codex-shaped.
+    init?(_ info: Info) {
+        guard let (sheet, rows, cellW, cellH) = Self.sheet(info) else { return nil }
         self.info = info
         version = rows == 11 ? 2 : 1
 
