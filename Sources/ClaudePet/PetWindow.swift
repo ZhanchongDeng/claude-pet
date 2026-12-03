@@ -225,6 +225,7 @@ final class PetController: NSObject {
         didSet {
             guard mode != oldValue else { return }
             onModeChange?(mode)
+            syncVitals()
             // A skin plays outside the notch only: hand the animation over when crossing it.
             if skin != nil { render(); syncAnimation() }
         }
@@ -310,6 +311,11 @@ final class PetController: NSObject {
     private var typing = false
     /// Width then height, eased by `requestLayout`.
     private var reveal = Tween(duration: 0.5)
+    /// Usage hearts and energy over the floating pet's head.
+    private let vitalsHUD = VitalsHUD()
+    private var vitals = Vitals()
+    /// Top of the current skin's idle frame above its opaque pixels, as a fraction of the frame.
+    private var skinHeadroom: CGFloat = 0
     /// Claude Desktop's sessions, as Codex-style cards under the floating pet while no request is out.
     private lazy var sessionsCard = SessionsCard()
     private var overSessions = false
@@ -390,12 +396,64 @@ final class PetController: NSObject {
     func show() {
         panel.orderFrontRegardless()
         syncRequestUI()
+        syncVitals()
     }
 
     func hide() {
         panel.orderOut(nil)
         card.hide()
         sessionsCard.hide()
+        syncVitals()
+    }
+
+    // MARK: Vitals
+
+    func updateVitals(_ new: Vitals) {
+        guard new != vitals else { return }
+        vitals = new
+        vitalsHUD.update(new)
+        syncVitals()
+    }
+
+    /// Re-reads the threshold setting.
+    func vitalsSettingChanged() {
+        syncVitals()
+        if request != nil { updateFloatingCard() } else { updateSessionsCard() }
+    }
+
+    var vitalsShown: Bool { vitalsHUD.isShown }
+
+    /// Where the hearts and bar sit on screen: centred on the body, just over the head.
+    private var vitalsBars: CGRect {
+        let size = VitalsHUD.barsSize(scale: scale)
+        let frame = panel.frame
+        let headTop: CGFloat
+        if view.skinFrame != nil {
+            let r = view.skinRect
+            headTop = frame.minY + r.maxY - r.height * skinHeadroom
+        } else {
+            // The pixel pet's canvas keeps the bubble's room over its head: sit above the canvas.
+            headTop = frame.maxY
+        }
+        return CGRect(x: sessionsAnchor.midX - size.width / 2, y: headTop + 3, width: size.width, height: size.height)
+    }
+
+    /// The bars' place while they can show at all, kept whether they show now or not.
+    private var vitalsReserve: CGRect? {
+        mode == .floating && Vitals.threshold > 0 ? vitalsBars : nil
+    }
+
+    /// The pet's frame grown up to the bars' place: what the cards above the pet stand on.
+    private var cardAnchor: CGRect {
+        var r = panel.frame
+        if let reserve = vitalsReserve, reserve.maxY > r.maxY { r.size.height = reserve.maxY - r.minY }
+        return r
+    }
+
+    private func syncVitals() {
+        let on = mode == .floating && panel.isVisible && vitals.isDue(threshold: Vitals.threshold)
+        if on { vitalsHUD.place(bars: vitalsBars, scale: scale, below: panel) }
+        vitalsHUD.setShown(on, below: panel)
     }
 
     // MARK: Desktop sessions
@@ -598,6 +656,31 @@ final class PetController: NSObject {
         write(view, path)
         if let content = card.contentView { write(content, path + "-card.png") }
         if let content = sessionsCard.contentView { write(content, path + "-sessions.png") }
+        // Everything around the pet as it sits on screen, at 2×.
+        let parts = [view, vitalsHUD.contentView, card.contentView, sessionsCard.contentView].compactMap { $0 }
+        let area = parts.compactMap { $0.window?.frame }.reduce(panel.frame) { $0.union($1) }.insetBy(dx: -12, dy: -12)
+        guard let scene = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(area.width * 2), pixelsHigh: Int(area.height * 2),
+                                           bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                           colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        scene.size = area.size
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: scene)
+        NSColor(white: 0.55, alpha: 1).setFill()
+        CGRect(origin: .zero, size: area.size).fill()
+        for part in parts {
+            guard let frame = part.window?.frame, let rep = part.bitmapImageRepForCachingDisplay(in: part.bounds) else { continue }
+            part.cacheDisplay(in: part.bounds, to: rep)
+            let alpha = part.window?.alphaValue ?? 1
+            rep.draw(in: CGRect(x: frame.minX - area.minX, y: frame.minY - area.minY, width: frame.width, height: frame.height),
+                     from: .zero, operation: .sourceOver, fraction: alpha, respectFlipped: true, hints: nil)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        try? scene.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + "-scene.png"))
+    }
+
+    /// Tests: shows or hides the hearts' tooltip as hovering would.
+    func hoverVitals(_ on: Bool) {
+        vitalsHUD.hover(at: on ? vitalsBars.center : .zero)
     }
 
     /// Puts the request where the current mode shows it.
@@ -636,7 +719,7 @@ final class PetController: NSObject {
             cardCollapse?.cancel()
             cardCollapse = nil
             seenRequestID = request?.id
-            card.show(requestView, near: panel.frame, expanded: true)
+            card.show(requestView, near: cardAnchor, expanded: true)
         } else if card.isExpanded {
             guard cardCollapse == nil else { return }
             // A short grace period, so crossing from the pet to the card does not close it.
@@ -666,7 +749,7 @@ final class PetController: NSObject {
     }
 
     private func collapseCard() {
-        if requestSeen || request == nil { hideCard() } else { card.show(requestView, near: panel.frame, expanded: false) }
+        if requestSeen || request == nil { hideCard() } else { card.show(requestView, near: cardAnchor, expanded: false) }
     }
 
     private func hideCard() {
@@ -691,6 +774,7 @@ final class PetController: NSObject {
         panel.setFrame(NSRect(origin: panel.frame.origin, size: Self.size(for: newScale)), display: true)
         layoutFloating()
         syncRequestUI()
+        syncVitals()
         trackMouse()
     }
 
@@ -702,8 +786,9 @@ final class PetController: NSObject {
         let x = (corner == .bottomLeft || corner == .topLeft) ? screen.minX + margin : screen.maxX - size.width - margin
         let y = (corner == .bottomLeft || corner == .bottomRight) ? screen.minY + margin : screen.maxY - size.height - margin
         panel.setFrameOrigin(NSPoint(x: x, y: y))
-        card.follow(panel.frame)
+        card.follow(cardAnchor)
         sessionsCard.follow(sessionsAnchor)
+        syncVitals()
         trackMouse()
     }
 
@@ -949,9 +1034,13 @@ final class PetController: NSObject {
         skinRow = skinRowNow()
         skinIndex = 0
         if skin == nil { view.skinFrame = nil }
+        skinHeadroom = skin?.frames(.idle).first.flatMap { image in
+            PetPicker.opaqueBounds(image).map { $0.minY / CGFloat(image.height) }
+        } ?? 0
         render()
         syncAnimation()
         updateSessionsCard()
+        syncVitals()
     }
 
     private var usesSkin: Bool { skin != nil && mode != .notch }
@@ -1292,6 +1381,7 @@ final class PetController: NSObject {
         case .floating:
             let hit = view.hitsSprite(at: local)
             if panel.ignoresMouseEvents == hit { panel.ignoresMouseEvents = !hit }
+            vitalsHUD.hover(at: NSEvent.mouseLocation)
             if usesSkin { lookTowardPointer() }
             if hit != petHovered {
                 if hit, usesSkin, state != .sleeping {
@@ -1365,6 +1455,11 @@ final class PetController: NSObject {
         let bodyMid = view.skinFrame != nil ? sprite.midX : sprite.minX + sprite.width * 11 / CGFloat(PixelCanvas.standardWidth)
         var r = panel.frame
         r.origin.x = bodyMid - r.width / 2
+        // Above the pet when there is no room below: over the hearts' place too.
+        if mode == .floating, Vitals.threshold > 0 {
+            let top = r.maxY + 3 + VitalsHUD.barsSize(scale: scale).height
+            r.size.height = top - r.minY
+        }
         return r
     }
 
@@ -1443,8 +1538,9 @@ final class PetController: NSObject {
 
     @objc private func windowDidMove(_ note: Notification) {
         guard mode == .floating else { return }
-        card.follow(panel.frame)
+        card.follow(cardAnchor)
         sessionsCard.follow(sessionsAnchor)
+        syncVitals()
         UserDefaults.standard.set(NSStringFromPoint(panel.frame.origin), forKey: Self.originKey)
     }
 

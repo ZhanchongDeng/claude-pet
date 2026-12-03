@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let tracker = SessionTracker()
     private let quotas = QuotaStore()
     private let usageAPI = OAuthUsageSource()
+    /// Tests: made-up hearts and energy levels.
+    private var vitalsOverride: Vitals?
     private let updates = UpdateChecker()
     private let requests = RequestCenter()
     private var pet: PetController!
@@ -331,8 +333,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         usageAPI.onLoginNeed = { [unowned self] in self.settings.refresh() }
         claudeLogin.onChange = { [unowned self] in self.settings.refresh() }
         claudeLogin.onSignedIn = { [unowned self] in self.usageAPI.reload() }
-        usageAPI.onUpdate = { [unowned self] five, week in
-            self.quotas.offer(five: five, week: week)
+        usageAPI.onUpdate = { [unowned self] parsed in
+            self.quotas.offerAPI(parsed)
             self.claudeLogin.reset()
             self.refresh()
         }
@@ -379,6 +381,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let id = control["skin"] as? String { self.chooseSkin(id.isEmpty ? nil : id) }
             if let id = control["sessions_toggle_read"] as? String { self.pet.toggleReadSessionCard(id) }
             if let id = control["sessions_dismiss"] as? String { self.pet.dismissSessionCard(id) }
+            // Tests: the hearts' threshold, made-up levels ({} for the real ones) and the tooltip.
+            if let threshold = control["vitals_threshold"] as? Int {
+                Vitals.threshold = threshold
+                self.pet.vitalsSettingChanged()
+            }
+            if let test = control["vitals_test"] as? [String: Any] {
+                func meter(_ key: String) -> Vitals.Meter? {
+                    (test[key] as? Double).map { Vitals.Meter(left: $0, detail: "\(key): \(Int(($0 * 100).rounded()))% left · resets in 2d 4h") }
+                }
+                self.vitalsOverride = test.isEmpty ? nil : Vitals(hearts: meter("hearts"), energy: meter("energy"))
+                self.refresh()
+            }
+            if let hover = control["vitals_hover"] as? Bool { self.pet.hoverVitals(hover) }
             if let follow = control["sessions_follow"] as? [String: Any], let row = follow["row"] as? Int,
                let text = follow["text"] as? String { self.pet.followUpSessionCard(row, text: text) }
             // Tests: renders the pet's windows to PNG, even with the display asleep.
@@ -454,6 +469,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // What the pet actually shows (a click's wave wins over the tracker's state).
             snapshot["shown"] = self.shownDisplay().state.rawValue
             snapshot["quotas"] = self.quotas.snapshot()
+            let vitals = self.quotas.vitals()
+            snapshot["vitals"] = [
+                "hearts": vitals.hearts.map { $0.left } ?? NSNull(), "energy": vitals.energy.map { $0.left } ?? NSNull(),
+                "threshold": Vitals.threshold, "shown": self.pet.vitalsShown,
+            ] as [String: Any]
             snapshot["usage_api"] = self.usageAPI.status
             snapshot["usage_token_expires_at"] = self.usageAPI.tokenExpiresAt.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()
             snapshot["notch"] = self.pet.mode != .floating
@@ -549,6 +569,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             leader: leader?.id,
             leaderFolder: leader?.cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
         ).map { ($0.value, $0.detail) })
+        pet.updateVitals(vitalsOverride ?? quotas.vitals())
         panel.refresh()
         settings.refresh()
         scheduleWake()
@@ -1028,6 +1049,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.state = hours == DesktopSessionList.windowHours ? .on : .off
         }
         menu.addItem(submenu: window, title: tr("Sessions récentes", "Recent sessions"))
+
+        let vitals = NSMenu()
+        for threshold in Vitals.thresholdChoices {
+            let title: String
+            switch threshold {
+            case 100: title = tr("Toujours", "Always")
+            case 0: title = tr("Jamais", "Never")
+            default: title = tr("Sous \(threshold) % restants", "Below \(threshold)% left")
+            }
+            let item = vitals.addItem(action: title) { [unowned self] in
+                Vitals.threshold = threshold
+                self.pet.vitalsSettingChanged()
+            }
+            item.state = threshold == Vitals.threshold ? .on : .off
+        }
+        menu.addItem(submenu: vitals, title: tr("Cœurs d'usage", "Usage hearts"))
 
         let pets = NSMenu()
         let pixel = pets.addItem(action: tr("Claude (pixel)", "Claude (pixel)")) { [unowned self] in self.chooseSkin(nil) }

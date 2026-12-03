@@ -21,7 +21,7 @@ final class OAuthUsageSource: NSObject, URLSessionTaskDelegate {
     private static let userAgent = "claude-code/2.1.300"
     private static let interval: TimeInterval = 5 * 60
 
-    var onUpdate: ((QuotaStore.Window?, QuotaStore.Window?) -> Void)?
+    var onUpdate: ((Parsed) -> Void)?
     /// Changes of `needsLogin`, for the settings' "Connect Claude Code" row.
     var onLoginNeed: (() -> Void)?
     private(set) var status = tr("pas encore interrogée", "not queried yet")
@@ -151,15 +151,15 @@ final class OAuthUsageSource: NSObject, URLSessionTaskDelegate {
                 fail(tr("réponse illisible", "unreadable response"))
                 return
             }
-            let (five, week) = Self.parse(json, now: Date())
-            guard five != nil || week != nil else {
+            let parsed = Self.parse(json, now: Date())
+            guard parsed.five != nil || parsed.week != nil else {
                 fail(tr("réponse sans quotas (format changé ?)", "response without quotas (format changed?)"))
                 return
             }
             backoff = 0
             lastSuccess = Date()
             status = Self.upToDate
-            onUpdate?(five, week)
+            onUpdate?(parsed)
             schedule(after: Self.interval)
         case 401:
             // Claude Code may have renewed the token since: read it again soon.
@@ -184,9 +184,17 @@ final class OAuthUsageSource: NSObject, URLSessionTaskDelegate {
 
     // MARK: Parsing
 
-    /// Reads both shapes seen in the wild: the `limits` array (`session`, `weekly_all`) and the older
-    /// flat `five_hour` / `seven_day` objects with `utilization`.
-    static func parse(_ json: [String: Any], now: Date) -> (QuotaStore.Window?, QuotaStore.Window?) {
+    struct Parsed {
+        var five: QuotaStore.Window?
+        var week: QuotaStore.Window?
+        /// A weekly limit on one model (`weekly_scoped`), with the model's name.
+        var scoped: QuotaStore.Window?
+        var scopedName: String?
+    }
+
+    /// Reads both shapes seen in the wild: the `limits` array (`session`, `weekly_all`, `weekly_scoped`)
+    /// and the older flat `five_hour` / `seven_day` objects with `utilization`.
+    static func parse(_ json: [String: Any], now: Date) -> Parsed {
         func date(_ value: Any?) -> Date? {
             guard let s = value as? String else { return nil }
             let f = ISO8601DateFormatter()
@@ -197,19 +205,23 @@ final class OAuthUsageSource: NSObject, URLSessionTaskDelegate {
             guard let p = (percent as? NSNumber)?.doubleValue, p.isFinite, (0...100).contains(p) else { return nil }
             return QuotaStore.Window(usedPercentage: p, resetsAt: date(reset), updated: now, source: .oauthAPI)
         }
-        var five: QuotaStore.Window?, week: QuotaStore.Window?
+        var out = Parsed()
         if let limits = json["limits"] as? [[String: Any]] {
             for entry in limits {
                 switch entry["kind"] as? String {
-                case "session": five = five ?? window(entry["percent"], entry["resets_at"])
-                case "weekly_all": week = week ?? window(entry["percent"], entry["resets_at"])
+                case "session": out.five = out.five ?? window(entry["percent"], entry["resets_at"])
+                case "weekly_all": out.week = out.week ?? window(entry["percent"], entry["resets_at"])
+                case "weekly_scoped" where out.scoped == nil:
+                    out.scoped = window(entry["percent"], entry["resets_at"])
+                    let model = (entry["scope"] as? [String: Any])?["model"] as? [String: Any]
+                    out.scopedName = model?["display_name"] as? String
                 default: break
                 }
             }
         }
-        if five == nil, let f = json["five_hour"] as? [String: Any] { five = window(f["utilization"], f["resets_at"]) }
-        if week == nil, let w = json["seven_day"] as? [String: Any] { week = window(w["utilization"], w["resets_at"]) }
-        return (five, week)
+        if out.five == nil, let f = json["five_hour"] as? [String: Any] { out.five = window(f["utilization"], f["resets_at"]) }
+        if out.week == nil, let w = json["seven_day"] as? [String: Any] { out.week = window(w["utilization"], w["resets_at"]) }
+        return out
     }
 
     // MARK: Keychain

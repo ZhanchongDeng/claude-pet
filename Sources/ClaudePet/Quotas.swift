@@ -47,6 +47,12 @@ final class QuotaStore {
 
     private(set) var fiveHour: Window?
     private(set) var week: Window?
+    /// A weekly limit on one model (the usage API's `weekly_scoped`), and that model's name.
+    private(set) var scoped: Window?
+    private(set) var scopedName: String?
+    /// The usage API's last answer had no 5-hour window: the account has none, whatever Desktop's
+    /// history still holds.
+    private var noFiveHourLimit = false
     private var contexts: [String: Context] = [:]
     private var historyModified: Date?
     /// Top-level keys of the last status line payload, to see what a given Claude client sends.
@@ -58,6 +64,8 @@ final class QuotaStore {
            let saved = try? JSONDecoder().decode(Saved.self, from: data) {
             fiveHour = saved.fiveHour
             week = saved.week
+            scoped = saved.scoped
+            scopedName = saved.scopedName
         }
         reloadDesktopHistory()
     }
@@ -129,6 +137,15 @@ final class QuotaStore {
         contexts[id] = nil
     }
 
+    func offerAPI(_ parsed: OAuthUsageSource.Parsed) {
+        noFiveHourLimit = parsed.five == nil
+        if let s = parsed.scoped, s.updated >= (scoped?.updated ?? .distantPast) {
+            scoped = s
+            scopedName = parsed.scopedName
+        }
+        offer(five: parsed.five, week: parsed.week)
+    }
+
     func offer(five: Window?, week: Window?) {
         if let five, five.updated >= (fiveHour?.updated ?? .distantPast) { fiveHour = five }
         if let week, week.updated >= (self.week?.updated ?? .distantPast) { self.week = week }
@@ -173,7 +190,10 @@ final class QuotaStore {
             return Reading(title: title, value: min(1, w.usedPercentage / 100), detail: text, note: note)
         }
 
-        let five = quota(tr("Quota 5 h", "5-hour quota"), tr("5 heures", "5 hours"), fiveHour, length: 5 * 3600)
+        let five = noFiveHourLimit
+            ? Reading(title: tr("5 heures", "5 hours"), detail: tr("Quota 5 h : aucun sur ce compte", "5-hour quota: none on this account"),
+                      note: tr("pas de limite", "no limit"))
+            : quota(tr("Quota 5 h", "5-hour quota"), tr("5 heures", "5 hours"), fiveHour, length: 5 * 3600)
         let weekly = quota(tr("Quota semaine", "Weekly quota"), tr("Semaine", "Week"), week, length: 7 * 86400)
         let ctx: Reading
         if let c = context(for: leader) {
@@ -191,6 +211,31 @@ final class QuotaStore {
         return [five, weekly, ctx]
     }
 
+    /// What the hearts and energy bar over the pet show: the tightest window as hearts, the next as
+    /// energy. With a 5-hour window, hearts are the 5 hours and energy the week; without one (accounts
+    /// on weekly limits only), hearts are the week and energy the weekly limit on one model.
+    func vitals(now: Date = Date()) -> Vitals {
+        func live(_ w: Window?, length: TimeInterval) -> Window? {
+            guard let w else { return nil }
+            if let reset = w.resetsAt { return reset > now ? w : nil }
+            return now.timeIntervalSince(w.updated) <= length ? w : nil
+        }
+        func meter(_ w: Window?, _ name: String) -> Vitals.Meter? {
+            guard let w else { return nil }
+            let left = max(0, min(100, 100 - w.usedPercentage))
+            var detail = name + tr(" : ", ": ") + Self.percent(left) + tr(" restant", " left")
+            if let reset = w.resetsAt { detail += tr(" · reset dans ", " · resets in ") + Self.duration(now, reset) }
+            return Vitals.Meter(left: left / 100, detail: detail)
+        }
+        let five = noFiveHourLimit ? nil : live(fiveHour, length: 5 * 3600)
+        let week = live(self.week, length: 7 * 86400)
+        if let five {
+            return Vitals(hearts: meter(five, tr("5 heures", "5 hours")), energy: meter(week, tr("Semaine", "Week")))
+        }
+        let model = scopedName.map { tr("Semaine \($0)", "\($0) week") } ?? tr("Semaine (un modèle)", "Week (one model)")
+        return Vitals(hearts: meter(week, tr("Semaine", "Week")), energy: meter(live(scoped, length: 7 * 86400), model))
+    }
+
     func snapshot() -> [String: Any] {
         func w(_ w: Window?) -> Any {
             guard let w else { return NSNull() }
@@ -199,7 +244,8 @@ final class QuotaStore {
                     "updated": w.updated.timeIntervalSince1970, "source": w.source.rawValue]
         }
         return [
-            "five_hour": w(fiveHour), "seven_day": w(week),
+            "five_hour": w(fiveHour), "seven_day": w(week), "seven_day_scoped": w(scoped),
+            "scoped_name": scopedName ?? NSNull(), "no_five_hour_limit": noFiveHourLimit,
             "last_status": ["keys": lastStatusKeys, "at": lastStatusAt.map { $0.timeIntervalSince1970 } ?? 0],
             "contexts": contexts.mapValues { ["used_percentage": $0.usedPercentage, "estimated": $0.estimated] },
         ]
@@ -210,10 +256,12 @@ final class QuotaStore {
     private struct Saved: Codable {
         var fiveHour: Window?
         var week: Window?
+        var scoped: Window?
+        var scopedName: String?
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(Saved(fiveHour: fiveHour, week: week)) {
+        if let data = try? JSONEncoder().encode(Saved(fiveHour: fiveHour, week: week, scoped: scoped, scopedName: scopedName)) {
             UserDefaults.standard.set(data, forKey: Self.defaultsKey)
         }
     }
@@ -222,7 +270,7 @@ final class QuotaStore {
         (value as? NSNumber)?.doubleValue
     }
 
-    private static func percent(_ value: Double) -> String {
+    static func percent(_ value: Double) -> String {
         value > 0 && value < 1 ? tr("<1 %", "<1%") : "\(Int(value.rounded()))" + tr(" %", "%")
     }
 

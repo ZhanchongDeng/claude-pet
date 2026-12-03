@@ -113,6 +113,12 @@ final class PetPicker: NSView {
 
     /// The opaque part of an image: frames carry room around the pet that would make it look small.
     static func trimmed(_ image: CGImage) -> CGImage {
+        guard let bounds = opaqueBounds(image) else { return image }
+        return image.cropping(to: bounds) ?? image
+    }
+
+    /// Bounds of the pixels with alpha over 24, rows counted from the top as `cropping` counts them.
+    static func opaqueBounds(_ image: CGImage) -> CGRect? {
         let w = image.width, h = image.height
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
         let drawn: Bool = rgba.withUnsafeMutableBytes { buffer in
@@ -122,14 +128,14 @@ final class PetPicker: NSView {
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
-        guard drawn else { return image }
+        guard drawn else { return nil }
         var minX = w, minY = h, maxX = -1, maxY = -1
         for y in 0..<h { for x in 0..<w where rgba[(y * w + x) * 4 + 3] > 24 {
             minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
         } }
-        guard maxX >= minX, maxY >= minY else { return image }
-        // Row 0 of the buffer is the top of the image, as `cropping` counts.
-        return image.cropping(to: CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)) ?? image
+        guard maxX >= minX, maxY >= minY else { return nil }
+        // Row 0 of the buffer is the top of the image.
+        return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
     }
 }
 
