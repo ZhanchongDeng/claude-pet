@@ -23,10 +23,13 @@ struct DesktopSession: Equatable {
             case .needsYou: return NSColor(srgbRed: 1.0, green: 0.55, blue: 0.2, alpha: 1)
             case .blocked: return NSColor(srgbRed: 1.0, green: 0.33, blue: 0.33, alpha: 1)
             case .review: return NSColor(srgbRed: 0.29, green: 0.56, blue: 1.0, alpha: 1)
-            case .running: return NSColor(srgbRed: 0.24, green: 0.84, blue: 0.55, alpha: 1)
+            case .running: return NSColor(srgbRed: 0.98, green: 0.80, blue: 0.18, alpha: 1)
             case .done: return NSColor(white: 0.55, alpha: 1)
             }
         }
+
+        /// A finished turn the user has not read: the bell's count, the bar at rest and the card's check.
+        static let unreadColor = NSColor(srgbRed: 0.24, green: 0.84, blue: 0.55, alpha: 1)
     }
 
     /// `local_…`: what the `claude://code/continue?session=` link takes.

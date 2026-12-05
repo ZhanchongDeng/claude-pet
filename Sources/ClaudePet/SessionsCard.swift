@@ -164,8 +164,12 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
         return topID.flatMap { id in sessions.first { $0.id == id } }.map { [$0] } ?? []
     }
 
-    /// The little bar under the pet at rest: green while anything is unread or running (the bell's count), grey otherwise.
-    private var restColor: NSColor? { active.isEmpty ? nil : DesktopSession.Status.running.color }
+    /// The little bar under the pet at rest: green while anything is unread (the bell's count), yellow while
+    /// sessions only run, grey otherwise.
+    private var restColor: NSColor? {
+        if active.contains(where: \.unread) { return DesktopSession.Status.unreadColor }
+        return active.isEmpty ? nil : DesktopSession.Status.running.color
+    }
 
     func setSessions(_ list: [DesktopSession]) {
         sessions = list
@@ -505,7 +509,7 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
         var slot = place(CGRect(x: 0, y: 0, width: Self.toolbarSize.width, height: toolbarHeight))
         slot.origin.x = min(max(anchor.midX - frame.minX - slot.width / 2, m), size.width - m - slot.width)
         content.layoutContent(items: items.map { CardItem(session: $0.session, rect: place($0.rect), background: $0.background, content: $0.content) },
-                              toolbar: slot, toolbarProgress: toolbarProgress, restColor: restColor, badge: active.count,
+                              toolbar: slot, toolbarProgress: toolbarProgress, restColor: restColor, badge: active.filter(\.unread).count,
                               trayOpen: trayOpen, flash: flashText, expanded: expanded, editingID: editingID,
                               canWrite: !sessions.isEmpty)
         panel.setFrame(frame, display: true)
@@ -766,7 +770,7 @@ private final class ActivityView: NSView {
                 let text = "\(min(badge, 99))".attributed(.systemFont(ofSize: 9, weight: .bold), .white)
                 let w = max(14, ceil(text.size().width) + 6)
                 let r = CGRect(x: center.x + 3, y: center.y - 13, width: w, height: 14)
-                DesktopSession.Status.running.color.setFill()
+                DesktopSession.Status.unreadColor.setFill()
                 NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7).fill()
                 text.draw(at: CGPoint(x: r.midX - text.size().width / 2, y: r.minY + 1), width: w)
             }
@@ -838,7 +842,7 @@ private final class ActivityView: NSView {
         let r: CGFloat = 8.5
         let rect = CGRect(x: center.x - r, y: center.y - r, width: 2 * r, height: 2 * r)
         // Unread "done" is green, like the bar and the bell's count: grey is kept for what was read.
-        let color = live ? (s.status == .done ? DesktopSession.Status.running.color : s.status.color) : theme.dim
+        let color = live ? (s.status == .done ? DesktopSession.Status.unreadColor : s.status.color) : theme.dim
         if s.status == .running {
             color.withAlphaComponent(0.25).setStroke()
             let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.5, dy: 1.5))
