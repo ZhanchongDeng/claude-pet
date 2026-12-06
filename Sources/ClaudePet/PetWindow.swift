@@ -330,6 +330,8 @@ final class PetController: NSObject {
     /// The status icon was clicked: read ↔ unread.
     var onToggleRead: ((DesktopSession) -> Void)?
     var onFollowUp: ((DesktopSession, String) -> Void)?
+    var onNewSession: ((_ voice: Bool) -> Void)?
+    var onNewSessionMenu: ((_ view: NSView, _ button: CGRect) -> Void)?
 
     override init() {
         let saved = UserDefaults.standard.integer(forKey: Self.scaleKey)
@@ -367,6 +369,8 @@ final class PetController: NSObject {
         sessionsCard.onDismiss = { [unowned self] session in self.onDismissSession?(session) }
         sessionsCard.onToggleRead = { [unowned self] session in self.onToggleRead?(session) }
         sessionsCard.onFollowUp = { [unowned self] session, text in self.onFollowUp?(session, text) }
+        sessionsCard.onNewSession = { [unowned self] voice in self.onNewSession?(voice) }
+        sessionsCard.onNewSessionMenu = { [unowned self] view, button in self.onNewSessionMenu?(view, button) }
         sessionsCard.onEditing = { [unowned self] editing in
             self.sessionsEditing = editing
             if !editing { self.trackMouse() }
@@ -469,7 +473,9 @@ final class PetController: NSObject {
         overSessions = on
         updateSessionsCard()
     }
-    func pressSessionsTool(_ name: String) { sessionsCard.press(name) }
+    func pressSessionsTool(_ name: String) {
+        if name == "write_menu" { sessionsCard.pickNewSessionTarget() } else { sessionsCard.press(name) }
+    }
     func openSessionCard(_ index: Int) {
         let cards = sessionsCard.shownCards
         guard index < cards.count else { return }

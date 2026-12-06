@@ -249,6 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.readDesktopSessions(force: true)
         }
         pet.onFollowUp = { [unowned self] session, text in self.sendFollowUp(text, to: session) }
+        pet.onNewSession = { [unowned self] voice in self.openNewSession(in: NewSessionTarget.chosen, voice: voice) }
+        pet.onNewSessionMenu = { view, button in NewSessionMenu.pop(in: view, under: button) }
         pet.show()
         if let id = PetSkin.chosenID { applySkin(id) }
         readDesktopSessions()
@@ -395,6 +397,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.refresh()
             }
             if let hover = control["vitals_hover"] as? Bool { self.pet.hoverVitals(hover) }
+            // Tests: starts a new session as the menu would ({"folders": [...], "voice": true}).
+            if let new = control["new_session"] as? [String: Any] {
+                let folders = new["folders"] as? [String] ?? []
+                let target = NewSessionTarget(name: folders.first.map { ($0 as NSString).lastPathComponent } ?? "", folders: folders)
+                self.openNewSession(in: target, voice: new["voice"] as? Bool == true)
+            }
             if let follow = control["sessions_follow"] as? [String: Any], let row = follow["row"] as? Int,
                let text = follow["text"] as? String { self.pet.followUpSessionCard(row, text: text) }
             // Tests: renders the pet's windows to PNG, even with the display asleep.
@@ -988,6 +996,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    // MARK: New session
+
+    /// Opens Desktop's new-session composer on the target, in front. With `voice`, also presses the
+    /// composer's record button so the user can just talk, which takes Accessibility; without it the
+    /// composer just waits there for typing.
+    private func openNewSession(in target: NewSessionTarget, voice: Bool) {
+        NSWorkspace.shared.open(target.url)
+        NSRunningApplication.runningApplications(withBundleIdentifier: DesktopReadState.desktopBundleID)
+            .first?.activate(options: [.activateAllWindows])
+        guard voice else { return }
+        guard AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) else {
+            pet.flashSessions(tr("Autorise l'accessibilité pour la voix", "Allow Accessibility for voice"))
+            return
+        }
+        // Desktop takes a moment to show the composer; look for its button for a few seconds.
+        let deadline = Date().addingTimeInterval(4)
+        func attempt() {
+            if DesktopComposer.pressRecord() { return }
+            guard Date() < deadline else {
+                pet.flashSessions(tr("Bouton micro introuvable", "Couldn't find the mic button"))
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: attempt)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: attempt)
     }
 
     private static func postKey(_ code: CGKeyCode, flags: CGEventFlags = []) {

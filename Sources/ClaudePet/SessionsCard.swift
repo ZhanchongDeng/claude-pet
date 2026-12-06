@@ -105,6 +105,10 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
     var onToggleRead: ((DesktopSession) -> Void)?
     /// A follow-up to send, with the app that had the keyboard before the field took it.
     var onFollowUp: ((DesktopSession, String) -> Void)?
+    /// The pencil (false) or the voice button (true): a new session where new sessions open.
+    var onNewSession: ((_ voice: Bool) -> Void)?
+    /// A right click on either: the menu that picks where new sessions open, anchored to that button.
+    var onNewSessionMenu: ((_ view: NSView, _ button: CGRect) -> Void)?
     /// The follow-up field takes or gives back the keyboard.
     var onEditing: ((Bool) -> Void)?
     var onLayoutChange: (() -> Void)?
@@ -329,7 +333,7 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
 
     // MARK: Follow-up
 
-    /// Opens the follow-up field. Called from a click (the reply button, the pencil), it takes the
+    /// Opens the follow-up field. Called from a click (the reply button), it takes the
     /// keyboard right away, inside that click: macOS only hands the keyboard to a non-activating panel
     /// when the user clicks it, so taking it later (or from code) leaves the keys with the app in front.
     func beginFollowUp(_ id: String) {
@@ -357,12 +361,6 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
 
     /// The app that had the keyboard before the follow-up field took it.
     private var previousApp: NSRunningApplication?
-
-    /// The pencil: a follow-up on the most pressing session, else on the first in the list.
-    func beginFollowUpOnTop() {
-        guard let target = stackSource.first else { return }
-        beginFollowUp(target.id)
-    }
 
     /// `handBack`: give the keyboard back to the app that had it (not when a send activates Claude).
     func endEditing(handBack: Bool = true) {
@@ -510,8 +508,7 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
         slot.origin.x = min(max(anchor.midX - frame.minX - slot.width / 2, m), size.width - m - slot.width)
         content.layoutContent(items: items.map { CardItem(session: $0.session, rect: place($0.rect), background: $0.background, content: $0.content) },
                               toolbar: slot, toolbarProgress: toolbarProgress, restColor: restColor, badge: active.filter(\.unread).count,
-                              trayOpen: trayOpen, flash: flashText, expanded: expanded, editingID: editingID,
-                              canWrite: !sessions.isEmpty)
+                              trayOpen: trayOpen, flash: flashText, expanded: expanded, editingID: editingID)
         panel.setFrame(frame, display: true)
         return true
     }
@@ -538,7 +535,6 @@ private final class ActivityView: NSView {
     private var flash: String?
     private var expanded = false
     private var editingID: String?
-    private var canWrite = false
     private var hoveredCard: String?
     private var hoveredControl: String?
     private(set) var field: NSTextField?
@@ -551,7 +547,7 @@ private final class ActivityView: NSView {
     private var clickable: [CardItem] { items.filter { $0.content > 0.5 } }
 
     func layoutContent(items: [CardItem], toolbar: CGRect, toolbarProgress: CGFloat, restColor: NSColor?, badge: Int,
-                       trayOpen: Bool, flash: String?, expanded: Bool, editingID: String?, canWrite: Bool) {
+                       trayOpen: Bool, flash: String?, expanded: Bool, editingID: String?) {
         self.items = items
         self.toolbar = toolbar
         self.toolbarProgress = toolbarProgress
@@ -561,7 +557,6 @@ private final class ActivityView: NSView {
         self.flash = flash
         self.expanded = expanded
         self.editingID = editingID
-        self.canWrite = canWrite
         if let id = hoveredCard, !clickable.contains(where: { $0.session.id == id }) { hoveredCard = nil }
         syncField()
         needsDisplay = true
@@ -675,13 +670,28 @@ private final class ActivityView: NSView {
         }
     }
 
-    /// Toolbar buttons by name (tests too): "write", "voice", "expand".
+    override func rightMouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if let button = toolbarButtons().first(where: { $0.rect.contains(p) && ($0.name == "write" || $0.name == "voice") }) {
+            pickNewSessionTarget(under: button.rect)
+        }
+    }
+
+    /// The menu of where new sessions open (tests too, under the pencil).
+    func pickNewSessionTarget(under rect: CGRect? = nil) {
+        guard let owner else { return }
+        if owner.editingID != nil { owner.endEditing() }
+        owner.onNewSessionMenu?(self, rect ?? toolbarButtons().first { $0.name == "write" }?.rect ?? bounds)
+    }
+
+    /// Toolbar buttons by name (tests too): "write", "voice", "bell", "collapse", "expand".
     func press(_ name: String) {
         guard let owner else { return }
         switch name {
-        case "write":
-            if owner.editingID != nil { owner.endEditing() } else { owner.beginFollowUpOnTop() }
-            owner.onLayoutChange?()
+        case "write", "voice":
+            // A new session, not a reply: each card has its own reply button.
+            if owner.editingID != nil { owner.endEditing() }
+            owner.onNewSession?(name == "voice")
         case "bell":
             owner.setTrayOpen(true)
         case "collapse":
@@ -689,7 +699,7 @@ private final class ActivityView: NSView {
         case "expand":
             owner.setExpanded(!owner.expanded)
         default:
-            owner.flash(tr("La voix arrive bientôt", "Voice is coming later"), for: 2)
+            break
         }
     }
 
@@ -763,9 +773,8 @@ private final class ActivityView: NSView {
             case "bell": symbol = "bell"
             default: symbol = "chevron.down"
             }
-            let enabled = b.name == "write" ? canWrite : b.name != "voice"
             let center = CGPoint(x: b.rect.midX, y: b.rect.midY)
-            drawSymbol(symbol, center: center, size: 15, color: enabled ? theme.title : theme.dim)
+            drawSymbol(symbol, center: center, size: 15, color: theme.title)
             if b.name == "bell", badge > 0 {
                 let text = "\(min(badge, 99))".attributed(.systemFont(ofSize: 9, weight: .bold), .white)
                 let w = max(14, ceil(text.size().width) + 6)
@@ -897,6 +906,7 @@ private final class ActivityView: NSView {
 extension SessionsCard {
     /// Tests: a toolbar button by name.
     func press(_ name: String) { content.press(name) }
+    func pickNewSessionTarget() { content.pickNewSessionTarget() }
 
     /// Tests: renders the cards at a given expansion, as the animation would show them.
     func snapshotProgress(_ value: CGFloat) {
