@@ -390,7 +390,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 func meter(_ key: String) -> Vitals.Meter? {
                     (test[key] as? Double).map { Vitals.Meter(left: $0, detail: "\(key): \(Int(($0 * 100).rounded()))% left · resets in 2d 4h") }
                 }
-                self.vitalsOverride = test.isEmpty ? nil : Vitals(hearts: meter("hearts"), energy: meter("energy"))
+                self.vitalsOverride = test.isEmpty ? nil
+                    : Vitals(hearts: meter("hearts"), energy: meter("energy"), stale: test["stale"] as? String)
                 self.refresh()
             }
             if let hover = control["vitals_hover"] as? Bool { self.pet.hoverVitals(hover) }
@@ -473,6 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             snapshot["vitals"] = [
                 "hearts": vitals.hearts.map { $0.left } ?? NSNull(), "energy": vitals.energy.map { $0.left } ?? NSNull(),
                 "threshold": Vitals.threshold, "shown": self.pet.vitalsShown,
+                "stale": self.vitalsStaleNote() ?? NSNull(),
             ] as [String: Any]
             snapshot["usage_api"] = self.usageAPI.status
             snapshot["usage_token_expires_at"] = self.usageAPI.tokenExpiresAt.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull()
@@ -561,6 +563,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         TokenLedger.shared.flush(wait: true)
     }
 
+    /// The figures are older than three polls of the usage API: how old, and why when the API says.
+    private func vitalsStaleNote(now: Date = Date()) -> String? {
+        guard let last = quotas.lastUpdate, now.timeIntervalSince(last) > 15 * 60 else { return nil }
+        var note = tr("Usage pas à jour depuis \(QuotaStore.duration(last, now))", "Usage not updated for \(QuotaStore.duration(last, now))")
+        if OAuthUsageSource.isEnabled, !usageAPI.isUpToDate { note += " · " + usageAPI.status }
+        return note
+    }
+
     private func refresh() {
         let display = shownDisplay()
         pet.update(state: display.state, tool: display.tool)
@@ -569,7 +579,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             leader: leader?.id,
             leaderFolder: leader?.cwd.map { URL(fileURLWithPath: $0).lastPathComponent }
         ).map { ($0.value, $0.detail) })
-        pet.updateVitals(vitalsOverride ?? quotas.vitals())
+        var vitals = vitalsOverride ?? quotas.vitals()
+        if vitalsOverride == nil { vitals.stale = vitalsStaleNote() }
+        pet.updateVitals(vitals)
         panel.refresh()
         settings.refresh()
         scheduleWake()

@@ -12,6 +12,9 @@ struct Vitals: Equatable {
 
     var hearts: Meter?
     var energy: Meter?
+    /// Set while the figures are old (`AppDelegate.vitalsStaleNote`): how old, and why. The bars turn
+    /// grey and a clock stands beside them.
+    var stale: String?
 
     /// Shown once a meter falls to this percentage left; 100 always shows them, 0 never does.
     static let thresholdKey = "vitalsThreshold"
@@ -26,7 +29,10 @@ struct Vitals: Equatable {
 
     /// Low enough on either meter to be worth showing.
     func isDue(threshold: Int) -> Bool {
-        guard threshold > 0, let hearts else { return false }
+        guard threshold > 0 else { return false }
+        // Old figures can hide a low quota: show that they are old.
+        if stale != nil { return true }
+        guard let hearts else { return false }
         if threshold >= 100 { return true }
         let lowest = min(hearts.left, energy?.left ?? 1)
         return lowest * 100 <= Double(threshold)
@@ -60,7 +66,7 @@ final class VitalsHUD {
     /// `bars`: where the bars go on screen. The window extends above them for the tooltip.
     func place(bars: CGRect, scale: Int, below pet: NSWindow) {
         view.unit = VitalsView.unit(scale: scale)
-        let width = max(bars.width, 280)
+        let width = max(bars.width, 400)
         let frame = CGRect(x: bars.midX - width / 2, y: bars.minY, width: width, height: bars.height + VitalsView.tooltipRoom)
         if panel.frame != frame { panel.setFrame(frame, display: true) }
         if shown { panel.order(.below, relativeTo: pet.windowNumber) }
@@ -87,7 +93,7 @@ final class VitalsHUD {
 
     /// The tooltip, while the cursor (screen coordinates) is over the bars.
     func hover(at mouse: CGPoint) {
-        let over = shown && view.barsRect.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY).insetBy(dx: -4, dy: -4).contains(mouse)
+        let over = shown && view.hoverRect.offsetBy(dx: panel.frame.minX, dy: panel.frame.minY).insetBy(dx: -4, dy: -4).contains(mouse)
         if view.hovered != over { view.hovered = over }
     }
 
@@ -107,7 +113,7 @@ final class VitalsView: NSView {
     /// Points per art pixel.
     var unit: CGFloat = 2 { didSet { if unit != oldValue { needsDisplay = true } } }
 
-    static let tooltipRoom: CGFloat = 44
+    static let tooltipRoom: CGFloat = 76
     private static let heartCount = 5
     /// 9×8 heart: `o` outline, `f` fill, `h` shine.
     private static let heart = [
@@ -123,6 +129,17 @@ final class VitalsView: NSView {
     private static let heartSize = (w: 9, h: 8)
     private static let gap = 1
     private static let barHeight = 5
+    /// 7×7 clock beside the hearts while the figures are old: `o` outline, `w` face, `h` hands.
+    private static let clock = [
+        "..ooo..",
+        ".owhwo.",
+        "owwhwwo",
+        "owwhhwo",
+        "owwwwwo",
+        ".owwwo.",
+        "..ooo..",
+    ]
+    private static let clockGap = 2
 
     static func unit(scale: Int) -> CGFloat { max(1.5, CGFloat(scale) * 0.4) }
 
@@ -137,12 +154,22 @@ final class VitalsView: NSView {
         return CGRect(x: (bounds.width - size.width) / 2, y: 0, width: size.width, height: size.height)
     }
 
+    /// The bars, and the clock when it shows: where hovering opens the tooltip.
+    var hoverRect: CGRect {
+        guard vitals.stale != nil else { return barsRect }
+        let bars = barsRect
+        return CGRect(x: bars.minX, y: bars.minY, width: bars.width + CGFloat(Self.clockGap + 7) * unit, height: bars.height)
+    }
+
     override var isFlipped: Bool { false }
 
     private static let outline = NSColor(srgbRed: 0.10, green: 0.06, blue: 0.10, alpha: 0.92)
     private static let heartFill = NSColor(srgbRed: 0.93, green: 0.20, blue: 0.29, alpha: 1)
     private static let heartShine = NSColor(srgbRed: 1.0, green: 0.78, blue: 0.80, alpha: 1)
     private static let empty = NSColor(srgbRed: 0.22, green: 0.12, blue: 0.16, alpha: 0.72)
+    private static let staleFill = NSColor(srgbRed: 0.50, green: 0.52, blue: 0.58, alpha: 1)
+    private static let staleShine = NSColor(srgbRed: 0.78, green: 0.80, blue: 0.85, alpha: 1)
+    private static let clockFace = NSColor(srgbRed: 0.99, green: 0.84, blue: 0.36, alpha: 1)
 
     private static func energyColor(_ left: Double) -> NSColor {
         if left < 0.10 { return NSColor(srgbRed: 0.93, green: 0.26, blue: 0.24, alpha: 1) }
@@ -151,7 +178,8 @@ final class VitalsView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext, let hearts = vitals.hearts else { return }
+        guard let ctx = NSGraphicsContext.current?.cgContext, vitals.hearts != nil || vitals.stale != nil else { return }
+        let stale = vitals.stale != nil
         let u = unit
         let bars = barsRect
         ctx.setShouldAntialias(false)
@@ -163,7 +191,7 @@ final class VitalsView: NSView {
         }
 
         // Hearts, full ones first, each in quarters (bottom-left, top-left, top-right, bottom-right).
-        let quarters = Self.quarters(hearts.left)
+        let quarters = Self.quarters(vitals.hearts?.left ?? 0)
         let top = bars.maxY
         for i in 0..<Self.heartCount {
             let originX = bars.minX + CGFloat(i * (Self.heartSize.w + Self.gap)) * u
@@ -174,7 +202,8 @@ final class VitalsView: NSView {
                     let left = x <= 4, upper = y <= 3
                     let quarter = left ? (upper ? 1 : 0) : (upper ? 2 : 3)
                     let on = quarter < filled
-                    px(x, y, originX: originX, top: top, on ? (ch == "h" ? Self.heartShine : Self.heartFill) : Self.empty)
+                    let lit = ch == "h" ? (stale ? Self.staleShine : Self.heartShine) : (stale ? Self.staleFill : Self.heartFill)
+                    px(x, y, originX: originX, top: top, on ? lit : Self.empty)
                 }
             }
         }
@@ -193,17 +222,27 @@ final class VitalsView: NSView {
             let lit = energy.left > 0 ? max(1, Int((Double(cells) * energy.left).rounded())) : 0
             if lit > 0 {
                 let fill = CGRect(x: inner.minX, y: inner.minY, width: CGFloat(lit) * u, height: inner.height)
-                let color = Self.energyColor(energy.left)
+                let color = stale ? Self.staleFill : Self.energyColor(energy.left)
                 color.setFill()
                 fill.fill()
                 color.blended(withFraction: 0.45, of: .white)?.setFill()
                 CGRect(x: fill.minX, y: fill.maxY - u, width: fill.width, height: u).fill()
             }
         }
+        if stale {
+            let originX = bars.maxX + CGFloat(Self.clockGap) * u
+            for (y, row) in Self.clock.enumerated() {
+                for (x, ch) in row.enumerated() where ch != "." {
+                    px(x, y, originX: originX, top: top, ch == "w" ? Self.clockFace : Self.outline)
+                }
+            }
+        }
         ctx.setShouldAntialias(true)
 
         guard hovered else { return }
-        let lines = [hearts.detail, vitals.energy?.detail].compactMap { $0 }
+        // How old, then why, each on a line of its own.
+        let staleLines = vitals.stale?.components(separatedBy: " · ") ?? []
+        let lines = staleLines + [vitals.hearts?.detail, vitals.energy?.detail].compactMap { $0 }
         let text = NSAttributedString(string: lines.joined(separator: "\n"), attributes: [
             .font: NSFont.systemFont(ofSize: 11, weight: .medium),
             .foregroundColor: NSColor.white,

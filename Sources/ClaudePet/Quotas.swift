@@ -236,6 +236,9 @@ final class QuotaStore {
         return Vitals(hearts: meter(week, tr("Semaine", "Week")), energy: meter(live(scoped, length: 7 * 86400), model))
     }
 
+    /// When the newest quota figure arrived, from any source; nil before the first.
+    var lastUpdate: Date? { [fiveHour, week, scoped].compactMap { $0?.updated }.max() }
+
     func snapshot() -> [String: Any] {
         func w(_ w: Window?) -> Any {
             guard let w else { return NSNull() }
