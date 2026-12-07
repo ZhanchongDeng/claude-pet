@@ -1,7 +1,7 @@
 import AppKit
 
-/// Usage left, as an adventure game shows health: hearts for the tightest quota window, an energy bar
-/// for the next one (`QuotaStore.vitals`).
+/// Usage left, as an adventure game shows health: hearts for the 5-hour window, an energy bar for the
+/// week (`QuotaStore.vitals`).
 struct Vitals: Equatable {
     struct Meter: Equatable {
         /// 0…1 of the window still available.
@@ -32,10 +32,9 @@ struct Vitals: Equatable {
         guard threshold > 0 else { return false }
         // Old figures can hide a low quota: show that they are old.
         if stale != nil { return true }
-        guard let hearts else { return false }
-        if threshold >= 100 { return true }
-        let lowest = min(hearts.left, energy?.left ?? 1)
-        return lowest * 100 <= Double(threshold)
+        let levels = [hearts?.left, energy?.left].compactMap { $0 }
+        guard let lowest = levels.min() else { return false }
+        return threshold >= 100 || lowest * 100 <= Double(threshold)
     }
 }
 
@@ -178,8 +177,11 @@ final class VitalsView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext, vitals.hearts != nil || vitals.stale != nil else { return }
+        guard let ctx = NSGraphicsContext.current?.cgContext,
+              vitals.hearts != nil || vitals.energy != nil || vitals.stale != nil else { return }
         let stale = vitals.stale != nil
+        // No 5-hour figure yet: grey hearts rather than empty ones, which would read as none left.
+        let heartsUnknown = vitals.hearts == nil
         let u = unit
         let bars = barsRect
         ctx.setShouldAntialias(false)
@@ -191,7 +193,7 @@ final class VitalsView: NSView {
         }
 
         // Hearts, full ones first, each in quarters (bottom-left, top-left, top-right, bottom-right).
-        let quarters = Self.quarters(vitals.hearts?.left ?? 0)
+        let quarters = Self.quarters(vitals.hearts?.left ?? 1)
         let top = bars.maxY
         for i in 0..<Self.heartCount {
             let originX = bars.minX + CGFloat(i * (Self.heartSize.w + Self.gap)) * u
@@ -202,7 +204,8 @@ final class VitalsView: NSView {
                     let left = x <= 4, upper = y <= 3
                     let quarter = left ? (upper ? 1 : 0) : (upper ? 2 : 3)
                     let on = quarter < filled
-                    let lit = ch == "h" ? (stale ? Self.staleShine : Self.heartShine) : (stale ? Self.staleFill : Self.heartFill)
+                    let grey = stale || heartsUnknown
+                    let lit = ch == "h" ? (grey ? Self.staleShine : Self.heartShine) : (grey ? Self.staleFill : Self.heartFill)
                     px(x, y, originX: originX, top: top, on ? lit : Self.empty)
                 }
             }

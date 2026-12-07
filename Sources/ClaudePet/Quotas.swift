@@ -214,26 +214,26 @@ final class QuotaStore {
     /// What the hearts and energy bar over the pet show: the tightest window as hearts, the next as
     /// energy. With a 5-hour window, hearts are the 5 hours and energy the week; without one (accounts
     /// on weekly limits only), hearts are the week and energy the weekly limit on one model.
+    /// Hearts are always the 5-hour window and the bar always the week, so neither changes meaning
+    /// when a figure is missing. A window that has reset, or a 5-hour window the account isn't in
+    /// (nothing used lately, or no such limit), is full until a new figure says otherwise.
     func vitals(now: Date = Date()) -> Vitals {
-        func live(_ w: Window?, length: TimeInterval) -> Window? {
+        func meter(_ w: Window?, _ name: String, length: TimeInterval) -> Vitals.Meter? {
             guard let w else { return nil }
-            if let reset = w.resetsAt { return reset > now ? w : nil }
-            return now.timeIntervalSince(w.updated) <= length ? w : nil
-        }
-        func meter(_ w: Window?, _ name: String) -> Vitals.Meter? {
-            guard let w else { return nil }
+            if let reset = w.resetsAt, reset <= now {
+                return Vitals.Meter(left: 1, detail: name + tr(" : reset, plein", ": reset, full"))
+            }
+            if w.resetsAt == nil, now.timeIntervalSince(w.updated) > length { return nil }
             let left = max(0, min(100, 100 - w.usedPercentage))
             var detail = name + tr(" : ", ": ") + Self.percent(left) + tr(" restant", " left")
             if let reset = w.resetsAt { detail += tr(" · reset dans ", " · resets in ") + Self.duration(now, reset) }
             return Vitals.Meter(left: left / 100, detail: detail)
         }
-        let five = noFiveHourLimit ? nil : live(fiveHour, length: 5 * 3600)
-        let week = live(self.week, length: 7 * 86400)
-        if let five {
-            return Vitals(hearts: meter(five, tr("5 heures", "5 hours")), energy: meter(week, tr("Semaine", "Week")))
-        }
-        let model = scopedName.map { tr("Semaine \($0)", "\($0) week") } ?? tr("Semaine (un modèle)", "Week (one model)")
-        return Vitals(hearts: meter(week, tr("Semaine", "Week")), energy: meter(live(scoped, length: 7 * 86400), model))
+        let fiveName = tr("5 heures", "5 hours")
+        let hearts = noFiveHourLimit
+            ? Vitals.Meter(left: 1, detail: fiveName + tr(" : pas de fenêtre en cours, plein", ": no window running, full"))
+            : meter(fiveHour, fiveName, length: 5 * 3600)
+        return Vitals(hearts: hearts, energy: meter(week, tr("Semaine", "Week"), length: 7 * 86400))
     }
 
     /// When the newest quota figure arrived, from any source; nil before the first.
