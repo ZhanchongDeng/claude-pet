@@ -152,11 +152,14 @@ final class SessionsCard: NSObject, NSTextFieldDelegate {
     /// The card on top of the collapsed stack.
     private var topID: String? { editingID ?? stackSource.first?.id }
 
-    /// Every card that can be drawn: the list, plus the top card when the row limit leaves it out.
+    /// Every card that can be drawn, never more than the row limit: when the limit leaves the top card
+    /// out, it takes the first row and the last row goes.
     private var cards: [DesktopSession] {
-        var list = Array(sessions.prefix(DesktopSessionList.maxRows))
+        let limit = max(1, DesktopSessionList.maxRows)
+        var list = Array(sessions.prefix(limit))
         if let id = topID, !list.contains(where: { $0.id == id }), let top = sessions.first(where: { $0.id == id }) {
             list.insert(top, at: 0)
+            list.removeLast(list.count - limit)
         }
         return list
     }
