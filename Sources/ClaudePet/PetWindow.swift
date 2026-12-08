@@ -1511,7 +1511,7 @@ final class PetController: NSObject {
         case .floating: view.canvas = SpriteComposer.frame(state: state, tool: tool, t: t)
         case .flying, .dragging, .dropping:
             view.canvas = SpriteComposer.frame(state: state, tool: tool, t: t, bubble: false)
-        case .notch: view.canvas = SpriteComposer.compactFrame(state: state, tool: tool, t: t)
+        case .notch: view.canvas = SpriteComposer.compactFrame(state: state, tool: tool, t: t, head: skin?.notchHead)
         }
     }
 

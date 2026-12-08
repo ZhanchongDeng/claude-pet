@@ -40,6 +40,8 @@ final class PetSkin {
     private var frames: [Row: [CGImage]] = [:]
     /// Rows 9 and 10 of a v2 sheet: 16 poses, clockwise from looking up.
     private(set) var looks: [CGImage] = []
+    /// What the notch shows instead of the crab, when the pet's folder has one.
+    private(set) var notchHead: NotchHead?
     private var masks: [ObjectIdentifier: (width: Int, height: Int, alpha: [UInt8])] = [:]
 
     /// Where pets are looked for: Codex's own folder first, then this app's.
@@ -125,6 +127,7 @@ final class PetSkin {
             }
             if looks.count != 16 { looks = [] }
         }
+        notchHead = NotchHead(folder: info.folder)
     }
 
     /// The frames of a row, falling back to idle when the sheet left it empty.

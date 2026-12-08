@@ -65,6 +65,54 @@ struct PixelCanvas {
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
         )
     }
+
+    /// An image's pixels, one for one; nil when it is too big to be a sprite.
+    init?(image: CGImage, maxWidth: Int, maxHeight: Int) {
+        guard image.width > 0, image.height > 0, image.width <= maxWidth, image.height <= maxHeight,
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        self.init(width: image.width, height: image.height)
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn: Bool = bytes.withUnsafeMutableBytes { buffer in
+            guard let ctx = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.interpolationQuality = .none
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { return nil }
+        for i in 0..<(width * height) {
+            let a = UInt32(bytes[i * 4 + 3])
+            guard a > 0 else { continue }
+            // Back from premultiplied alpha.
+            let r = UInt32(bytes[i * 4]) * 255 / a, g = UInt32(bytes[i * 4 + 1]) * 255 / a, b = UInt32(bytes[i * 4 + 2]) * 255 / a
+            pixels[i] = min(r, 255) << 24 | min(g, 255) << 16 | min(b, 255) << 8 | a
+        }
+    }
+}
+
+/// A pet's own head for the notch, drawn in place of the crab: `notch.png` in the pet's folder, with
+/// `notch-closed.png` and `notch-happy.png` beside it for blinks, sleep and cheers when the pet has
+/// them. Each is at most 20×13 pixels, one image pixel per notch pixel, on a transparent background.
+struct NotchHead {
+    let open: PixelCanvas
+    let closed: PixelCanvas?
+    let happy: PixelCanvas?
+
+    static let maxWidth = 20
+    static let maxHeight = SpriteComposer.compactHeight
+
+    init?(folder: URL) {
+        func load(_ name: String) -> PixelCanvas? {
+            guard let source = CGImageSourceCreateWithURL(folder.appendingPathComponent(name) as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+            return PixelCanvas(image: image, maxWidth: Self.maxWidth, maxHeight: Self.maxHeight)
+        }
+        guard let open = load("notch.png") else { return nil }
+        self.open = open
+        closed = load("notch-closed.png")
+        happy = load("notch-happy.png")
+    }
 }
 
 struct Glyph {
@@ -134,18 +182,23 @@ enum SpriteComposer {
     }
 
     /// `t` advances at `fps(state:tool:)`.
-    static func compactFrame(state: PetState, tool: ToolKind?, t: Int) -> PixelCanvas {
-        let full = frame(state: state, tool: tool, t: t, bubble: false)
+    /// With `head`, a pet's own head peeks out instead of the crab, and every state shows its icon.
+    static func compactFrame(state: PetState, tool: ToolKind?, t: Int, head: NotchHead? = nil) -> PixelCanvas {
         var c = PixelCanvas(width: compactWidth, height: compactHeight)
-        for y in 0..<compactHeight {
-            for x in 0..<20 {
-                let p = full.pixel(x + compactOrigin.x, y + compactOrigin.y)
-                // The ground shadow is pointless on black.
-                if p != Palette.shadow { c.set(x, y, p) }
+        if let head {
+            drawHead(head, state: state, tool: tool, t: t, into: &c)
+        } else {
+            let full = frame(state: state, tool: tool, t: t, bubble: false)
+            for y in 0..<compactHeight {
+                for x in 0..<20 {
+                    let p = full.pixel(x + compactOrigin.x, y + compactOrigin.y)
+                    // The ground shadow is pointless on black.
+                    if p != Palette.shadow { c.set(x, y, p) }
+                }
             }
+            // The laptop already says what is going on.
+            if typesOnLaptop(state: state, tool: tool) { return c }
         }
-        // The laptop already says what is going on.
-        if typesOnLaptop(state: state, tool: tool) { return c }
         let iconX = 21, iconY = 4
         switch state {
         case .thinking:
@@ -167,6 +220,39 @@ enum SpriteComposer {
             break
         }
         return c
+    }
+
+    /// A pet's head in the compact crop's 20 columns, standing on the bottom edge. It moves the way the
+    /// crab does, but only ever down into the edge, so no gap opens under it.
+    private static func drawHead(_ head: NotchHead, state: PetState, tool: ToolKind?, t: Int, into c: inout PixelCanvas) {
+        var dx = 0, dy = 0
+        var face = head.open
+        // Commands and edits tick twice as fast for the crab's typing; the head keeps its pace.
+        let beat = typesOnLaptop(state: state, tool: tool) ? t / 2 : t
+        switch state {
+        case .idle:
+            dy = (t / 4) % 2
+            if t % 16 == 15 { face = head.closed ?? face }
+        case .thinking:
+            dy = (t / 3) % 2
+        case .working:
+            dy = beat % 2
+        case .error:
+            dx = t % 2 == 0 ? -1 : 1
+            face = head.closed ?? face
+        case .waiting:
+            dy = t % 4 == 0 ? 0 : 1
+        case .happy, .waving:
+            face = head.happy ?? face
+            dy = t % 2
+        case .sleeping:
+            face = head.closed ?? face
+            dy = 1
+        }
+        let x0 = (20 - face.width) / 2 + dx, y0 = compactHeight - face.height + dy
+        for y in 0..<face.height {
+            for x in 0..<face.width where face.alpha(x, y) > 0 { c.set(x0 + x, y0 + y, face.pixel(x, y)) }
+        }
     }
 
     /// `t` advances at `fps(state:tool:)`.
